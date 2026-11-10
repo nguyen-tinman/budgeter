@@ -516,6 +516,51 @@ const delete_income: ToolDef = {
 // ---------------------------------------------------------------------------
 
 /**
+ * A workspace's benefits_settings row (migration 013) as ANNUAL dollars, with
+ * zeros when the row doesn't exist. Applied to the PRIMARY filer: the health
+ * premium is a pre-tax payroll deduction, taxable stipends and the annual bonus
+ * are extra taxed wages, non-taxable stipends are cash on top of take-home, and
+ * employer stock into the 401k only feeds compute_retirement. Shared by every
+ * take-home path (compute_take_home, compute_sensitivity, the chat summary) so
+ * they agree.
+ */
+export function workspaceBenefitsAnnual(
+  ctx: ToolCtx,
+  workspaceId: number,
+): {
+  healthPremiumDollars: number;
+  taxableStipendsDollars: number;
+  nontaxableStipendsDollars: number;
+  bonusDollars: number;
+  stock401kDollars: number;
+  /** Wages added on top of the primary salary: taxable stipends + bonus. */
+  extraWagesDollars: number;
+} {
+  const b = ctx.benefits.get(workspaceId);
+  const taxableStipendsDollars = b?.taxableStipendsAnnualDollars ?? 0;
+  const bonusDollars = b?.annualBonusDollars ?? 0;
+  return {
+    healthPremiumDollars: round2((b?.healthPremiumMonthlyDollars ?? 0) * 12),
+    taxableStipendsDollars,
+    nontaxableStipendsDollars: b?.nontaxableStipendsAnnualDollars ?? 0,
+    bonusDollars,
+    stock401kDollars: b?.annualStock401kDollars ?? 0,
+    extraWagesDollars: round2(taxableStipendsDollars + bonusDollars),
+  };
+}
+
+/** Add non-taxable stipends to a takeHome() breakdown's cash figures. Taxes,
+ *  gross and the effective rate are unchanged (the stipend isn't wages). */
+export function withNontaxableStipends<T extends { annualTakeHomeDollars: number; monthlyTakeHomeDollars: number }>(
+  breakdown: T,
+  nontaxableStipendsDollars: number,
+): T {
+  if (nontaxableStipendsDollars === 0) return breakdown;
+  const annual = round2(breakdown.annualTakeHomeDollars + nontaxableStipendsDollars);
+  return { ...breakdown, annualTakeHomeDollars: annual, monthlyTakeHomeDollars: round2(annual / 12) };
+}
+
+/**
  * Compute a workspace's take-home breakdown, sourcing payroll withholdings
  * (employee side) from its savings accounts. Shared by compute_take_home and
  * the Trends income overlay so both agree exactly. Throws if the workspace's
@@ -531,6 +576,11 @@ function computeWorkspaceTakeHome(
   payrollPretaxDollars: number;
   payrollPostTaxDollars: number;
   fromCashContribDollars: number;
+  healthPremiumDollars: number;
+  taxableStipendsDollars: number;
+  nontaxableStipendsDollars: number;
+  bonusDollars: number;
+  stock401kDollars: number;
 } {
   const settings = ctx.tax.settingsForWorkspace(workspaceId);
   const tables = ctx.tax.tables(settings.taxYear);
@@ -555,12 +605,18 @@ function computeWorkspaceTakeHome(
     spouseIncome,
   );
   const pretaxPrimary = opts.overridePretax ?? wh.primary.pretaxAnnualDollars;
+  // Benefits (health premium, stipends, bonus). Stipends and bonus are added
+  // AFTER withholding resolution so %-of-salary 401k contributions stay on
+  // salary alone. An
+  // explicit pretaxHealthDollars argument overrides the stored premium.
+  const benefits = workspaceBenefitsAnnual(ctx, workspaceId);
+  const healthPremiumDollars = opts.pretaxHealthDollars ?? benefits.healthPremiumDollars;
 
-  const breakdown = takeHome({
+  const rawBreakdown = takeHome({
     primary: {
-      grossAnnualDollars: primaryIncome,
+      grossAnnualDollars: primaryIncome + benefits.extraWagesDollars,
       pretax401kDollars: pretaxPrimary,
-      pretaxHealthDollars: opts.pretaxHealthDollars ?? 0,
+      pretaxHealthDollars: healthPremiumDollars,
       postTaxPayrollDollars: wh.primary.postTaxPayrollAnnualDollars,
     },
     spouse: has_spouse
@@ -574,6 +630,7 @@ function computeWorkspaceTakeHome(
     settings,
     tables,
   });
+  const breakdown = withNontaxableStipends(rawBreakdown, benefits.nontaxableStipendsDollars);
 
   // Aggregate figures returned to callers cover the whole household (both
   // filers) so the reported pretax/post-tax/from-cash totals match what was
@@ -597,13 +654,18 @@ function computeWorkspaceTakeHome(
     payrollPretaxDollars,
     payrollPostTaxDollars,
     fromCashContribDollars,
+    healthPremiumDollars: round2(healthPremiumDollars),
+    taxableStipendsDollars: benefits.taxableStipendsDollars,
+    nontaxableStipendsDollars: benefits.nontaxableStipendsDollars,
+    bonusDollars: benefits.bonusDollars,
+    stock401kDollars: benefits.stock401kDollars,
   };
 }
 
 const compute_take_home: ToolDef = {
   name: "compute_take_home",
   description:
-    "Compute monthly + annual take-home for a workspace, applying federal + CA income tax, FICA, CA SDI, and payroll withholdings. By DEFAULT it sources payroll contributions from the workspace's savings accounts (employee side only): pre-tax payroll (traditional 401k, HSA) reduces taxable income and cash; post-tax payroll (Roth 401k) reduces cash only; from-cash accounts (Roth IRA, brokerage, HYSA) are returned as fromCashContribDollars but do NOT reduce take-home. Employer match is excluded. Returns the full breakdown.",
+    "Compute monthly + annual take-home for a workspace, applying federal + CA income tax, FICA, CA SDI, and payroll withholdings. By DEFAULT it sources payroll contributions from the workspace's savings accounts (employee side only): pre-tax payroll (traditional 401k, HSA) reduces taxable income and cash; post-tax payroll (Roth 401k) reduces cash only; from-cash accounts (Roth IRA, brokerage, HYSA) are returned as fromCashContribDollars but do NOT reduce take-home. Employer match is excluded. It also applies the workspace's benefits settings (get_benefits_settings): the health premium is a pre-tax deduction, taxable stipends and the annual bonus are added to gross wages, non-taxable stipends are added to take-home cash (employer stock into the 401k is echoed but doesn't touch take-home). Returns the full breakdown.",
   readOnly: true,
   inputSchema: {
     type: "object",
@@ -617,7 +679,7 @@ const compute_take_home: ToolDef = {
       pretaxHealthDollars: {
         type: "number",
         minimum: 0,
-        description: "Annual pre-tax health premium (separate from HSA). Default 0.",
+        description: "Override the annual pre-tax health premium (separate from HSA). Default: 12 x the workspace's benefits_settings healthPremiumMonthlyDollars (0 if unset).",
       },
     },
     required: ["workspaceId"],
@@ -640,6 +702,13 @@ const compute_take_home: ToolDef = {
       payrollPretaxDollars: { type: "number" },
       payrollPostTaxDollars: { type: "number" },
       fromCashContribDollars: { type: "number" },
+      // Benefits applied (annual): health premium deducted pre-tax, stipends
+      // added to wages (taxable) or to take-home (non-taxable).
+      healthPremiumDollars: { type: "number" },
+      taxableStipendsDollars: { type: "number" },
+      nontaxableStipendsDollars: { type: "number" },
+      bonusDollars: { type: "number" },
+      stock401kDollars: { type: "number" },
     },
   },
   handler: (args, ctx) => {
@@ -660,6 +729,11 @@ const compute_take_home: ToolDef = {
       payrollPretaxDollars: r.payrollPretaxDollars,
       payrollPostTaxDollars: r.payrollPostTaxDollars,
       fromCashContribDollars: r.fromCashContribDollars,
+      healthPremiumDollars: r.healthPremiumDollars,
+      taxableStipendsDollars: r.taxableStipendsDollars,
+      nontaxableStipendsDollars: r.nontaxableStipendsDollars,
+      bonusDollars: r.bonusDollars,
+      stock401kDollars: r.stock401kDollars,
     };
   },
 };
@@ -1031,9 +1105,13 @@ const compute_retirement: ToolDef = {
     const spouseTaxedGrossAnnualDollars = allIncomes
       .filter((i) => i.filingRole === "spouse" && i.taxStatus === "taxed")
       .reduce((s, i) => s + i.grossAnnualDollars, 0);
+    // Employer stock contributed into the 401k (benefits_settings) is part of
+    // the yearly inflow alongside the savings rows.
+    const stock401kDollars = workspaceBenefitsAnnual(ctx, a.workspaceId).stock401kDollars;
     const annualContributionDollars =
       a.annualContributionDollarsOverride ??
       round2(
+        stock401kDollars +
         retirementSavings.reduce(
           (sum, s) =>
             sum +
@@ -1163,6 +1241,10 @@ const compute_sensitivity: ToolDef = {
     // point of the sweep: a spouse's 10%-of-salary 401k must move along the
     // spouse axis, not the primary axis.
     const savingsRows = ctx.savings.list(a.workspaceId);
+    // Benefits apply to every cell the same way compute_take_home applies them:
+    // health premium pre-tax, taxable stipends + bonus on top of the swept
+    // primary salary, non-taxable stipends straight into cash.
+    const benefits = workspaceBenefitsAnnual(ctx, a.workspaceId);
 
     const primaryAxisDollars = stepAxis(a.primaryRangeDollars, N);
     const spouseAxisDollars = stepAxis(a.spouseRangeDollars, N);
@@ -1201,9 +1283,9 @@ const compute_sensitivity: ToolDef = {
       // anyway).
       const wh = resolveWithholdingsByOwner(savingsRows, p, s);
       const primary = {
-        grossAnnualDollars: p,
+        grossAnnualDollars: p + benefits.extraWagesDollars,
         pretax401kDollars: wh.primary.pretaxAnnualDollars,
-        pretaxHealthDollars: 0,
+        pretaxHealthDollars: benefits.healthPremiumDollars,
         postTaxPayrollDollars: wh.primary.postTaxPayrollAnnualDollars,
       };
       const spouse = s > 0
@@ -1221,7 +1303,7 @@ const compute_sensitivity: ToolDef = {
           settings: { ...settings, filing: baseFiling },
           tables,
         });
-        return { remaining: th.annualTakeHomeDollars - annualExpensesDollars, fallback: false };
+        return { remaining: th.annualTakeHomeDollars + benefits.nontaxableStipendsDollars - annualExpensesDollars, fallback: false };
       } catch (e) {
         if (baseFiling === "mfj") throw e; // MFJ should always have brackets
         const th = takeHome({
@@ -1230,7 +1312,7 @@ const compute_sensitivity: ToolDef = {
           settings: { ...settings, filing: "mfj" },
           tables,
         });
-        return { remaining: th.annualTakeHomeDollars - annualExpensesDollars, fallback: true };
+        return { remaining: th.annualTakeHomeDollars + benefits.nontaxableStipendsDollars - annualExpensesDollars, fallback: true };
       }
     }
 
@@ -3063,6 +3145,80 @@ const get_tax_settings: ToolDef = {
   },
 };
 
+const BENEFIT_AMOUNT_PROPS = {
+  healthPremiumMonthlyDollars: {
+    type: "number",
+    minimum: 0,
+    description: "Employee share of the health insurance premium per MONTH, withheld pre-tax (e.g. $250/mo = 250).",
+  },
+  taxableStipendsAnnualDollars: {
+    type: "number",
+    minimum: 0,
+    description: "Stipends paid through payroll and taxed as wages, per YEAR (remote-work, phone, wellness...).",
+  },
+  nontaxableStipendsAnnualDollars: {
+    type: "number",
+    minimum: 0,
+    description: "Tax-free reimbursements / allowances, per YEAR.",
+  },
+  annualBonusDollars: {
+    type: "number",
+    minimum: 0,
+    description: "Expected annual cash bonus, per YEAR; taxed as wages.",
+  },
+  annualStock401kDollars: {
+    type: "number",
+    minimum: 0,
+    description: "Employer stock contributed into the 401k, per YEAR. Not taxed now and not cash; adds to compute_retirement's annual contribution.",
+  },
+} as const;
+
+const get_benefits_settings: ToolDef = {
+  name: "get_benefits_settings",
+  description:
+    "Get a workspace's benefits settings: monthly pre-tax health premium, annual taxable / non-taxable stipends, annual bonus, and annual employer stock into the 401k. Returns null if never set (all treated as 0). These feed compute_take_home and compute_sensitivity, and drive the Planning page's job-offer comparison.",
+  readOnly: true,
+  inputSchema: {
+    type: "object",
+    properties: { workspaceId: { type: "integer", minimum: 1 } },
+    required: ["workspaceId"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: { workspaceId: { type: "integer" }, ...BENEFIT_AMOUNT_PROPS },
+  },
+  handler: (args, ctx) => {
+    const a = args as { workspaceId: number };
+    return ctx.benefits.get(a.workspaceId);
+  },
+};
+
+const set_benefits_settings: ToolDef = {
+  name: "set_benefits_settings",
+  description:
+    "Set (upsert) a workspace's benefits settings. All five amounts are DOLLARS and required: healthPremiumMonthlyDollars (per month, pre-tax); taxableStipendsAnnualDollars, nontaxableStipendsAnnualDollars, annualBonusDollars and annualStock401kDollars (per year). Pass 0 for any that don't apply.",
+  inputSchema: {
+    type: "object",
+    properties: { workspaceId: { type: "integer", minimum: 1 }, ...BENEFIT_AMOUNT_PROPS },
+    required: [
+      "workspaceId",
+      "healthPremiumMonthlyDollars",
+      "taxableStipendsAnnualDollars",
+      "nontaxableStipendsAnnualDollars",
+      "annualBonusDollars",
+      "annualStock401kDollars",
+    ],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: { saved: { type: "boolean" } },
+    required: ["saved"],
+  },
+  handler: (args, ctx) => ctx.benefits.set(args as Parameters<typeof ctx.benefits.set>[0]),
+};
+
 // Named update_* rather than set_* deliberately: in this registry set_* means a
 // full-required upsert (set_retirement_settings, set_sensitivity_settings) while
 // update_* means "only the fields provided change" (update_expense). These are
@@ -3866,6 +4022,8 @@ export const ALL_TOOLS: ToolDef[] = [
   compute_sensitivity,
   get_sensitivity_settings,
   set_sensitivity_settings,
+  get_benefits_settings,
+  set_benefits_settings,
   list_tax_tables,
   fetch_tax_source,
   fetch_tax_source_by_year,

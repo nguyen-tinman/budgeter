@@ -1,6 +1,10 @@
 <script lang="ts">
   import {
     api,
+    resolveContributionSplit,
+    type BenefitsSettings,
+    type Income,
+    type SavingsItem,
     type RetirementProjection,
     type SensitivityGrid,
     type SensitivitySettings,
@@ -37,10 +41,17 @@
     "federal-tax",
     "ca-tax",
     "fica",
+    "annual-bonus",
+    "stock-401k",
+    "health-premium",
+    "stipends",
+    "retirement-contribs",
+    "monthly-take-home",
     "monthly-expenses",
     "monthly-remaining",
     "delta-vs-base",
     "effective-rate",
+    "package-value",
     "compounded-30",
     "sensitivity",
     "roth-split",
@@ -55,11 +66,74 @@
   // Workspaces to compare side-by-side; pre-select all.
   let selected = $state<Set<number>>(new Set());
 
+  /** Annual retirement contributions pulled from the workspace's savings rows. */
+  interface Contribs {
+    traditional401k: number;
+    roth401k: number;
+    rothIra: number;
+    hsa: number;
+    employerMatch: number;
+    /** Employer stock into the 401k (benefits input, not a savings row). */
+    stock401k: number;
+  }
+  const NO_CONTRIBS: Contribs = { traditional401k: 0, roth401k: 0, rothIra: 0, hsa: 0, employerMatch: 0, stock401k: 0 };
+
   interface PerWs {
     takeHome: TakeHome | null;
     monthlyExp: number;
     remaining: number;
+    contribs: Contribs;
+    /** Annual: gross (incl. taxable stipends + bonus) + non-taxable stipends +
+     *  employer match + 401k stock − health premium. Null without a take-home. */
+    packageValue: number | null;
     error: string | null;
+  }
+
+  // Bound text of the per-workspace benefit inputs (dollar strings), kept
+  // apart from perWs so a refresh never overwrites what the user is typing in
+  // another column.
+  interface BenefitInputs { health: string; taxable: string; nontax: string; bonus: string; stock: string }
+  let benefitInputs = $state<Record<number, BenefitInputs>>({});
+  let benefitErrors = $state<Record<number, string | null>>({});
+
+  /** Sum each account type's employee contribution and every row's employer
+   *  match (annual). %-of-salary resolves against the OWNING filer's taxed
+   *  salary — the same base compute_take_home and compute_retirement use
+   *  (stipends excluded). */
+  function sumContribs(savings: SavingsItem[], incomes: Income[], stock401k: number): Contribs {
+    const taxedGross = (role: "primary" | "spouse") =>
+      incomes
+        .filter((i) => i.filingRole === role && i.taxStatus === "taxed")
+        .reduce((sum, i) => sum + i.grossAnnualDollars, 0);
+    const base = { primary: taxedGross("primary"), spouse: taxedGross("spouse") };
+    const c = { ...NO_CONTRIBS };
+    for (const row of savings) {
+      const { employeeMonthly, employerMonthly } = resolveContributionSplit(row, base[row.filingRole]);
+      const employeeAnnual = employeeMonthly * 12;
+      if (row.accountType === "traditional_401k") c.traditional401k += employeeAnnual;
+      else if (row.accountType === "roth_401k") c.roth401k += employeeAnnual;
+      else if (row.accountType === "roth_ira") c.rothIra += employeeAnnual;
+      else if (row.accountType === "hsa") c.hsa += employeeAnnual;
+      c.employerMatch += employerMonthly * 12;
+    }
+    return {
+      traditional401k: round2(c.traditional401k),
+      roth401k: round2(c.roth401k),
+      rothIra: round2(c.rothIra),
+      hsa: round2(c.hsa),
+      employerMatch: round2(c.employerMatch),
+      stock401k: round2(stock401k),
+    };
+  }
+
+  function toInputs(b: BenefitsSettings | null): BenefitInputs {
+    return {
+      health: formatDollars(b?.healthPremiumMonthlyDollars ?? 0),
+      taxable: formatDollars(b?.taxableStipendsAnnualDollars ?? 0),
+      nontax: formatDollars(b?.nontaxableStipendsAnnualDollars ?? 0),
+      bonus: formatDollars(b?.annualBonusDollars ?? 0),
+      stock: formatDollars(b?.annualStock401kDollars ?? 0),
+    };
   }
   // Per-workspace slice. Mutating one key only re-renders that row in the
   // comparison table; rows for other workspaces stay mounted as-is.
@@ -148,26 +222,93 @@
   // other workspaces stay rendered the whole time.
   async function refreshWorkspaceRow(id: number): Promise<void> {
     try {
-      const [incs, exps] = await Promise.all([api.listIncomes(id), api.listExpenses(id)]);
+      const [incs, exps, savings, benefits] = await Promise.all([
+        api.listIncomes(id),
+        api.listExpenses(id),
+        api.listSavings(id),
+        api.getBenefitsSettings(id),
+      ]);
       const expMonthly = monthlyExpenseTotal(exps);
       let t: TakeHome | null = null;
       if (incs.some((i) => i.taxStatus === "taxed")) {
         t = await api.computeTakeHome(id);
       }
+      const contribs = sumContribs(savings, incs, benefits?.annualStock401kDollars ?? 0);
+      if (!benefitInputs[id]) benefitInputs = { ...benefitInputs, [id]: toInputs(benefits) };
       perWs = {
         ...perWs,
         [id]: {
           takeHome: t,
           monthlyExp: expMonthly,
           remaining: t ? round2(t.monthlyTakeHomeDollars - expMonthly) : 0,
+          contribs,
+          packageValue: t
+            ? round2(
+                t.grossCombinedDollars +
+                  t.nontaxableStipendsDollars +
+                  contribs.employerMatch +
+                  contribs.stock401k -
+                  t.healthPremiumDollars,
+              )
+            : null,
           error: null,
         },
       };
     } catch (e) {
       perWs = {
         ...perWs,
-        [id]: { takeHome: null, monthlyExp: 0, remaining: 0, error: (e as Error).message },
+        [id]: {
+          takeHome: null,
+          monthlyExp: 0,
+          remaining: 0,
+          contribs: NO_CONTRIBS,
+          packageValue: null,
+          error: (e as Error).message,
+        },
       };
+    }
+  }
+
+  // Persist one workspace's benefit inputs (on change / Enter), then refresh
+  // just that column. The active workspace's sensitivity grid uses the same
+  // benefits, so it re-runs too.
+  async function saveBenefits(id: number): Promise<void> {
+    const inp = benefitInputs[id];
+    if (!inp) return;
+    const health = parseDollars(inp.health);
+    const taxable = parseDollars(inp.taxable);
+    const nontax = parseDollars(inp.nontax);
+    const bonus = parseDollars(inp.bonus);
+    const stock = parseDollars(inp.stock);
+    const amounts = [health, taxable, nontax, bonus, stock];
+    if (health === null || taxable === null || nontax === null || bonus === null || stock === null || amounts.some((v) => (v ?? 0) < 0)) {
+      benefitErrors = { ...benefitErrors, [id]: "Enter dollar amounts of $0 or more." };
+      return;
+    }
+    benefitErrors = { ...benefitErrors, [id]: null };
+    try {
+      await api.setBenefitsSettings({
+        workspaceId: id,
+        healthPremiumMonthlyDollars: health,
+        taxableStipendsAnnualDollars: taxable,
+        nontaxableStipendsAnnualDollars: nontax,
+        annualBonusDollars: bonus,
+        annualStock401kDollars: stock,
+      });
+      benefitInputs = {
+        ...benefitInputs,
+        [id]: {
+          health: formatDollars(health),
+          taxable: formatDollars(taxable),
+          nontax: formatDollars(nontax),
+          bonus: formatDollars(bonus),
+          stock: formatDollars(stock),
+        },
+      };
+      await refreshWorkspaceRow(id);
+      if (id === ws.activeId) void runSensitivityCompute(id, wsGen);
+    } catch (e) {
+      benefitErrors = { ...benefitErrors, [id]: (e as Error).message };
     }
   }
 
@@ -205,7 +346,12 @@
   }
 
   // Compare rows with Δ-vs-Current.
-  interface CompareRow extends PerWs { ws: Workspace; isBase: boolean; deltaRemaining: number }
+  interface CompareRow extends PerWs {
+    ws: Workspace;
+    isBase: boolean;
+    deltaRemaining: number;
+    deltaPackage: number | null;
+  }
   const compareRows = $derived<CompareRow[]>(((): CompareRow[] => {
     const ids = [...selected];
     const rows: CompareRow[] = [];
@@ -213,15 +359,26 @@
       const w = ws.list.find((x) => x.id === id);
       const p = perWs[id];
       if (!w || !p) continue;
-      rows.push({ ws: w, ...p, isBase: false, deltaRemaining: 0 });
+      rows.push({ ws: w, ...p, isBase: false, deltaRemaining: 0, deltaPackage: null });
     }
     const base = rows.find((r) => r.ws.kind === "current") ?? rows[0];
     return rows.map((r) => ({
       ...r,
       isBase: r === base,
       deltaRemaining: base ? round2(r.remaining - base.remaining) : 0,
+      deltaPackage:
+        base && r.packageValue !== null && base.packageValue !== null
+          ? round2(r.packageValue - base.packageValue)
+          : null,
     }));
   })());
+
+  // Hide the HSA row unless some compared workspace actually contributes.
+  const showHsa = $derived(compareRows.some((r) => r.contribs.hsa > 0));
+  const anyContribs = $derived(
+    compareRows.some((r) => Object.values(r.contribs).some((v) => v > 0)),
+  );
+
 
   // Restore the retirement form from the DB. Returns true if a saved row
   // existed (so the caller knows to auto-run the projection). `gen` is the
@@ -464,7 +621,7 @@
   <EdSection
     num={1}
     title="Scenarios, side-by-side"
-    deck="Tax-aware comparison across selected workspaces. Bottom row shows the delta against the base workspace (Current)."
+    deck="Compare job offers: each scenario column takes its own bonus, 401k stock, health premium and stipends, pulls 401k / Roth / IRA contributions and employer match from that workspace's savings accounts, and runs the full tax math. Δ rows compare against the base workspace (Current)."
   >
     <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px" data-testid="ws-toggles">
       {#each ws.list as w (w.id)}
@@ -503,6 +660,133 @@
           </tr>
         </thead>
         <tbody>
+          <tr class="pl-group"><td colspan={compareRows.length + 1}>Pay package — edit per scenario</td></tr>
+          <tr>
+            <td style="color: var(--text-2)">
+              Annual bonus <span class="bk-text-3">/yr</span><FootnoteRef topic="annual-bonus" n={FN["annual-bonus"]} onopen={openFootnote} />
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num">
+                {#if benefitInputs[r.ws.id]}
+                  <input
+                    class="bk-input pl-money-input"
+                    aria-label={`Annual bonus, ${r.ws.name}`}
+                    data-testid={`benefit-bonus-${r.ws.id}`}
+                    bind:value={benefitInputs[r.ws.id].bonus}
+                    onchange={() => saveBenefits(r.ws.id)}
+                  />
+                {/if}
+              </td>
+            {/each}
+          </tr>
+          <tr>
+            <td style="color: var(--text-2)">
+              Annual stock → 401k <span class="bk-text-3">/yr</span><FootnoteRef topic="stock-401k" n={FN["stock-401k"]} onopen={openFootnote} />
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num">
+                {#if benefitInputs[r.ws.id]}
+                  <input
+                    class="bk-input pl-money-input"
+                    aria-label={`Annual employer stock into 401k, ${r.ws.name}`}
+                    data-testid={`benefit-stock-${r.ws.id}`}
+                    bind:value={benefitInputs[r.ws.id].stock}
+                    onchange={() => saveBenefits(r.ws.id)}
+                  />
+                {/if}
+              </td>
+            {/each}
+          </tr>
+          <tr>
+            <td style="color: var(--text-2)">
+              Health premium <span class="bk-text-3">/mo</span><FootnoteRef topic="health-premium" n={FN["health-premium"]} onopen={openFootnote} />
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num">
+                {#if benefitInputs[r.ws.id]}
+                  <input
+                    class="bk-input pl-money-input"
+                    aria-label={`Health premium per month, ${r.ws.name}`}
+                    data-testid={`benefit-health-${r.ws.id}`}
+                    bind:value={benefitInputs[r.ws.id].health}
+                    onchange={() => saveBenefits(r.ws.id)}
+                  />
+                {/if}
+              </td>
+            {/each}
+          </tr>
+          <tr>
+            <td style="color: var(--text-2)">
+              Taxable stipends <span class="bk-text-3">/yr</span><FootnoteRef topic="stipends" n={FN["stipends"]} onopen={openFootnote} />
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num">
+                {#if benefitInputs[r.ws.id]}
+                  <input
+                    class="bk-input pl-money-input"
+                    aria-label={`Taxable stipends per year, ${r.ws.name}`}
+                    data-testid={`benefit-taxable-${r.ws.id}`}
+                    bind:value={benefitInputs[r.ws.id].taxable}
+                    onchange={() => saveBenefits(r.ws.id)}
+                  />
+                {/if}
+              </td>
+            {/each}
+          </tr>
+          <tr>
+            <td style="color: var(--text-2)">
+              Non-taxable stipends <span class="bk-text-3">/yr</span>
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num">
+                {#if benefitInputs[r.ws.id]}
+                  <input
+                    class="bk-input pl-money-input"
+                    aria-label={`Non-taxable stipends per year, ${r.ws.name}`}
+                    data-testid={`benefit-nontax-${r.ws.id}`}
+                    bind:value={benefitInputs[r.ws.id].nontax}
+                    onchange={() => saveBenefits(r.ws.id)}
+                  />
+                {/if}
+                {#if benefitErrors[r.ws.id]}
+                  <div style="color: var(--negative); font-size: 12px" data-testid={`benefit-error-${r.ws.id}`}>{benefitErrors[r.ws.id]}</div>
+                {/if}
+              </td>
+            {/each}
+          </tr>
+
+          <tr class="pl-group">
+            <td colspan={compareRows.length + 1}>
+              Retirement contributions <span class="bk-text-3">/yr, from each workspace's savings accounts</span><FootnoteRef topic="retirement-contribs" n={FN["retirement-contribs"]} onopen={openFootnote} />
+            </td>
+          </tr>
+          {#if !anyContribs}
+            <tr>
+              <td colspan={compareRows.length + 1} class="bk-text-3" style="font-style: italic">
+                No 401k / Roth / IRA accounts with contributions in these workspaces — add them on the Budget page (savings), per scenario.
+              </td>
+            </tr>
+          {:else}
+            {#each [
+              { key: "traditional401k", label: "Traditional 401k" },
+              { key: "roth401k", label: "Roth 401k" },
+              { key: "rothIra", label: "Roth IRA" },
+              ...(showHsa ? [{ key: "hsa", label: "HSA" }] : []),
+              { key: "employerMatch", label: "Employer match" },
+              { key: "stock401k", label: "Employer stock (401k)" },
+            ] as line (line.key)}
+              <tr>
+                <td style="color: var(--text-2)">{line.label}</td>
+                {#each compareRows as r (r.ws.id)}
+                  <td class="bk-cell-num" data-testid={`row-contrib-${line.key}-${r.ws.id}`}>
+                    <span class="bk-num">{formatDollars(r.contribs[line.key as keyof Contribs])}</span>
+                  </td>
+                {/each}
+              </tr>
+            {/each}
+          {/if}
+
+          <tr class="pl-group"><td colspan={compareRows.length + 1}>Taxes &amp; cash flow</td></tr>
           <tr>
             <td style="color: var(--text-2)">
               Gross combined<FootnoteRef topic="gross-taxed-annual" n={FN["gross-taxed-annual"]} onopen={openFootnote} />
@@ -539,6 +823,24 @@
             </td>
             {#each compareRows as r (r.ws.id)}
               <td class="bk-cell-num"><span class="bk-num">{r.takeHome ? formatDollars(-r.takeHome.ficaDollars) : "—"}</span></td>
+            {/each}
+          </tr>
+          <tr>
+            <td style="color: var(--text-2)">Health premium <span class="bk-text-3">/yr</span></td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num" data-testid={`row-health-${r.ws.id}`}>
+                <span class="bk-num">{r.takeHome ? formatDollars(-r.takeHome.healthPremiumDollars) : "—"}</span>
+              </td>
+            {/each}
+          </tr>
+          <tr>
+            <td style="color: var(--text-2)">
+              Monthly take-home<FootnoteRef topic="monthly-take-home" n={FN["monthly-take-home"]} onopen={openFootnote} />
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num" data-testid={`row-takehome-${r.ws.id}`}>
+                <span class="bk-num">{r.takeHome ? formatDollars(r.takeHome.monthlyTakeHomeDollars) : "—"}</span>
+              </td>
             {/each}
           </tr>
           <tr>
@@ -586,6 +888,31 @@
             </td>
             {#each compareRows as r (r.ws.id)}
               <td class="bk-cell-num"><span class="bk-num">{r.takeHome ? `${(r.takeHome.effectiveTaxRate * 100).toFixed(1)}%` : "—"}</span></td>
+            {/each}
+          </tr>
+          <tr style="background: var(--surface-2)">
+            <td style="font-family: var(--font-display); font-weight: 600">
+              Package value <span class="bk-text-3" style="font-weight: 400">/yr</span><FootnoteRef topic="package-value" n={FN["package-value"]} onopen={openFootnote} />
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num" data-testid={`row-package-${r.ws.id}`}>
+                <span class="bk-num" style="font-weight: 600; font-size: 15px">{r.packageValue !== null ? formatDollars(r.packageValue) : "—"}</span>
+              </td>
+            {/each}
+          </tr>
+          <tr>
+            <td style="font-style: italic; color: var(--text-3)">Package Δ vs base</td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num">
+                {#if r.isBase || r.deltaPackage === null}
+                  <span class="bk-text-3">—</span>
+                {:else}
+                  <span
+                    class="bk-num"
+                    style:color={r.deltaPackage >= 0 ? "var(--positive)" : "var(--negative)"}
+                  >{formatDollars(r.deltaPackage, { withSign: true })}</span>
+                {/if}
+              </td>
             {/each}
           </tr>
         </tbody>
@@ -808,16 +1135,40 @@
     <div><b>[{FN["federal-tax"]}] Federal tax.</b> Progressive bracket math on (taxedGross − pretax) using 2025 federal brackets at this workspace's filing status.</div>
     <div><b>[{FN["ca-tax"]}] CA state tax.</b> CA progressive brackets + CA-SDI surcharge on the same base.</div>
     <div><b>[{FN["fica"]}] FICA.</b> grossTaxed × 7.65% (6.2% SS + 1.45% Medicare).</div>
+    <div><b>[{FN["annual-bonus"]}] Annual bonus.</b> Added to the primary filer's taxed wages (income tax + FICA), not to the salary a %-of-salary 401k uses.</div>
+    <div><b>[{FN["stock-401k"]}] Annual stock → 401k.</b> Employer stock contributed into the 401k: not taxed now, not in take-home; added to the retirement projection's annual contribution and to package value.</div>
+    <div><b>[{FN["health-premium"]}] Health premium.</b> Employee share, withheld pre-tax: reduces federal + CA taxable income and FICA/SDI wages, and comes out of take-home. Annual = monthly × 12.</div>
+    <div><b>[{FN["stipends"]}] Stipends.</b> Taxable stipends are added to the primary filer's taxed wages (not to the salary a %-of-salary 401k uses); non-taxable stipends are added to take-home cash.</div>
+    <div><b>[{FN["retirement-contribs"]}] Retirement contributions.</b> Σ employee contribution × 12 per account type, and Σ employer match × 12, from the workspace's savings rows; %-of-salary resolves against the owner's taxed salary.</div>
+    <div><b>[{FN["monthly-take-home"]}] Monthly take-home.</b> (gross − taxes − pre-tax payroll − health premium − post-tax payroll + non-taxable stipends) ÷ 12.</div>
     <div><b>[{FN["monthly-expenses"]}] Monthly expenses.</b> Σ freqToMonthly(expense) per workspace.</div>
     <div><b>[{FN["monthly-remaining"]}] Monthly remaining.</b> monthlyTakeHome − monthlyExpenses per workspace.</div>
     <div><b>[{FN["delta-vs-base"]}] Δ vs base.</b> thisWorkspace.monthlyRemaining − baseWorkspace.monthlyRemaining (base = Current).</div>
     <div><b>[{FN["effective-rate"]}] Effective rate.</b> (fed + ca + fica + caSdi) ÷ grossTaxed annual.</div>
+    <div><b>[{FN["package-value"]}] Package value.</b> gross (incl. taxable stipends + bonus) + non-taxable stipends + employer match + 401k stock − health premium, per year. Excludes employer-paid premiums and equity.</div>
     <div><b>[{FN["compounded-30"]}] 30-year compounded delta.</b> Δ_monthly × 12 × 30 × 1.07 — rough projection at 7%.</div>
     <div><b>[{FN["sensitivity"]}] Sensitivity cells.</b> For each (primary, spouse) pair: computeTakeHome(...) − monthlyExpenses.</div>
     <div><b>[{FN["roth-split"]}] Roth split.</b> Fraction of new contributions routed to Roth (post-tax) vs Traditional (pre-tax).</div>
-    <div><b>[{FN["retirement-annual"]}] Annual retirement contribution.</b> Σ savings.monthlyContributionDollars (401k / Roth IRA / Roth 401k rows) × 12.</div>
+    <div><b>[{FN["retirement-annual"]}] Annual retirement contribution.</b> Σ savings.monthlyContributionDollars (401k / Roth IRA / Roth 401k rows) × 12, plus employer match and any annual employer stock into the 401k (section 1).</div>
     <div><b>[{FN["retirement-pretax"]}] Pre-tax @ retirement.</b> Initial balance compounded for (retirementAge − currentAge) years at growthRate, plus annual contribution per year (split traditional/roth by rothSplitPct).</div>
     <div><b>[{FN["retirement-aftertax"]}] After-tax @ retirement.</b> preTax − (traditionalBalance × ~22% effective-rate proxy). Replace with bracket math at retirement age when it ships.</div>
     <div style="margin-top: 8px"><em>Click any bracketed numeral to see the exact formula and trace it back to the raw inputs.</em></div>
   </div>
 </article>
+
+<style>
+  .pl-group td {
+    padding-top: 14px;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    border-bottom: 1px solid var(--border);
+  }
+  .pl-money-input {
+    width: 100%;
+    max-width: 130px;
+    margin-left: auto;
+    text-align: right;
+  }
+</style>

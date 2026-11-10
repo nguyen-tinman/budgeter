@@ -121,6 +121,15 @@ export function caTax(input: TakeHomeInput): JurisdictionResult {
 }
 
 /**
+ * Payroll-tax wages: gross minus the Section 125 health premium, which (unlike
+ * a traditional 401k deferral) is exempt from FICA and CA SDI as well as income
+ * tax.
+ */
+function payrollTaxWages(income: IndividualIncome): number {
+  return Math.max(0, income.grossAnnualDollars - income.pretaxHealthDollars);
+}
+
+/**
  * Per-individual FICA: Social Security (capped at wage base) + Medicare.
  * Note: Additional Medicare 0.9% on wages > $200k single / $250k MFJ is not
  * applied here for v1; document in doc/09-tax-math.md.
@@ -131,8 +140,9 @@ export function ficaForIndividual(
   ssRate: number,
   medicareRate: number,
 ): number {
-  const ss = Math.min(income.grossAnnualDollars, ssWageBaseDollars) * ssRate;
-  const med = income.grossAnnualDollars * medicareRate;
+  const wages = payrollTaxWages(income);
+  const ss = Math.min(wages, ssWageBaseDollars) * ssRate;
+  const med = wages * medicareRate;
   return round2(ss + med);
 }
 
@@ -141,7 +151,7 @@ export function caSdiForIndividual(
   income: IndividualIncome,
   sdiRate: number,
 ): number {
-  return round2(income.grossAnnualDollars * sdiRate);
+  return round2(payrollTaxWages(income) * sdiRate);
 }
 
 export function takeHome(input: TakeHomeInput): TakeHomeBreakdown {

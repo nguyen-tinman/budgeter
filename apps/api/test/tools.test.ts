@@ -949,3 +949,46 @@ describe("custom page over REST — the mutation gate still applies", () => {
     expect((await getPage(app)).exists).toBe(false);
   });
 });
+
+describe("benefits_settings persistence (migration 013, real DB)", () => {
+  async function postTool(app: Hono, name: string, args: unknown) {
+    return app.request(`/api/tools/${name}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(args),
+    });
+  }
+  const BENEFITS = {
+    healthPremiumMonthlyDollars: 150,
+    taxableStipendsAnnualDollars: 1200,
+    nontaxableStipendsAnnualDollars: 500,
+    annualBonusDollars: 8000,
+    annualStock401kDollars: 3000,
+  };
+
+  it("set → get round-trips, and clone_workspace copies the row", async () => {
+    const app = await freshApp();
+    expect(((await (await postTool(app, "get_benefits_settings", { workspaceId: 1 })).json()) as { result: unknown }).result).toBeNull();
+
+    const setRes = await postTool(app, "set_benefits_settings", { workspaceId: 1, ...BENEFITS, confirm: true });
+    expect(setRes.status).toBe(200);
+    const got = ((await (await postTool(app, "get_benefits_settings", { workspaceId: 1 })).json()) as { result: unknown }).result;
+    expect(got).toEqual({ workspaceId: 1, ...BENEFITS });
+
+    const cloneRes = await postTool(app, "clone_workspace", { id: 1, name: "Offer B", confirm: true });
+    const cloneId = ((await cloneRes.json()) as { result: { id: number } }).result.id;
+    const cloned = ((await (await postTool(app, "get_benefits_settings", { workspaceId: cloneId })).json()) as { result: unknown }).result;
+    expect(cloned).toEqual({ workspaceId: cloneId, ...BENEFITS });
+  });
+
+  it("rejects a negative amount", async () => {
+    const app = await freshApp();
+    const res = await postTool(app, "set_benefits_settings", {
+      workspaceId: 1,
+      ...BENEFITS,
+      healthPremiumMonthlyDollars: -1,
+      confirm: true,
+    });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+  });
+});

@@ -6,7 +6,7 @@ export const PACKAGE_NAME = "@budgetkit/core";
  * migration count so drift is caught at test time. Do NOT hardcode a new
  * number here — add a migration file and run that test.
  */
-export const SCHEMA_VERSION = 12; // 012_chat_log.sql (chat transcript persistence)
+export const SCHEMA_VERSION = 13; // 013_benefits_settings.sql (per-workspace health premium + stipends)
 
 export * from "./money.js";
 export * from "./models.js";

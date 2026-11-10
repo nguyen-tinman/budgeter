@@ -18,6 +18,8 @@ import {
   type SavingsRepo,
   type RetirementRepo,
   type SensitivityRepo,
+  type BenefitsRepo,
+  type BenefitsSettings,
   type SavingsAccountType,
   type ToolCallRecord,
   type WebRepo,
@@ -455,6 +457,15 @@ function mkMemoryCtx(): ToolCtx & {
     },
   };
 
+  const benefitsRows = new Map<number, BenefitsSettings>();
+  const benefits: BenefitsRepo = {
+    get: (workspaceId) => benefitsRows.get(workspaceId) ?? null,
+    set: (args) => {
+      benefitsRows.set(args.workspaceId, { ...args });
+      return { saved: true };
+    },
+  };
+
   // Categories fake — mirrors the canonical BUDGET set seeded by the prod
   // migrations (001 → 008_categories_budget_set) so cataloguer tests resolve
   // the same names/ids the real DB uses. The resolver's catch-all is
@@ -815,6 +826,7 @@ function mkMemoryCtx(): ToolCtx & {
     savings,
     retirement,
     sensitivity,
+    benefits,
     categories,
     transactions,
     statementImports,
@@ -2038,6 +2050,81 @@ describe("ToolRegistry — invocation + audit", () => {
   // -------------------------------------------------------------------------
   // M11 follow-ups (AHS round-2 fixes)
   // -------------------------------------------------------------------------
+
+  it("benefits: health premium is pre-tax (income tax + FICA), stipends add to wages / cash", async () => {
+    await registry.invoke(
+      "add_income",
+      { workspaceId: 1, label: "Salary", grossAnnualDollars: 100_000, taxStatus: "taxed" },
+      ctx,
+    );
+    const before = (await registry.invoke("compute_take_home", { workspaceId: 1 }, ctx)) as {
+      grossCombinedDollars: number;
+      ficaDollars: number;
+      federalTaxDollars: number;
+      annualTakeHomeDollars: number;
+      healthPremiumDollars: number;
+    };
+    expect(before.healthPremiumDollars).toBe(0);
+    expect(await registry.invoke("get_benefits_settings", { workspaceId: 1 }, ctx)).toBeNull();
+
+    await registry.invoke(
+      "set_benefits_settings",
+      {
+        workspaceId: 1,
+        healthPremiumMonthlyDollars: 200,
+        taxableStipendsAnnualDollars: 1_200,
+        nontaxableStipendsAnnualDollars: 600,
+        annualBonusDollars: 0,
+        annualStock401kDollars: 0,
+      },
+      ctx,
+    );
+    const after = (await registry.invoke("compute_take_home", { workspaceId: 1 }, ctx)) as typeof before & {
+      taxableStipendsDollars: number;
+      nontaxableStipendsDollars: number;
+    };
+    expect(after.healthPremiumDollars).toBe(2_400);
+    expect(after.taxableStipendsDollars).toBe(1_200);
+    expect(after.nontaxableStipendsDollars).toBe(600);
+    // Taxable stipend is wages; the premium is not part of gross.
+    expect(after.grossCombinedDollars).toBe(101_200);
+    // FICA base = 100,000 + 1,200 - 2,400 (Section 125 premium is FICA-exempt).
+    expect(after.ficaDollars).toBeCloseTo(98_800 * 0.0765, 2);
+    expect(after.federalTaxDollars).toBeLessThan(before.federalTaxDollars);
+    // Cash: + taxable stipend after tax, - premium after its tax savings, + 600 tax-free.
+    const delta = after.annualTakeHomeDollars - before.annualTakeHomeDollars;
+    expect(delta).toBeGreaterThan(600 + 1_200 * 0.5 - 2_400);
+    expect(delta).toBeLessThan(600 + 1_200 - 2_400 * 0.5);
+  });
+
+  it("benefits: annual bonus is taxed wages; 401k stock feeds retirement, not take-home", async () => {
+    await registry.invoke(
+      "add_income",
+      { workspaceId: 1, label: "Salary", grossAnnualDollars: 100_000, taxStatus: "taxed" },
+      ctx,
+    );
+    await registry.invoke(
+      "set_retirement_settings",
+      { workspaceId: 1, currentAge: 30, retirementAge: 65, initialBalanceDollars: 0, growthRate: 0.07, rothSplitPct: 0 },
+      ctx,
+    );
+    const base = { healthPremiumMonthlyDollars: 0, taxableStipendsAnnualDollars: 0, nontaxableStipendsAnnualDollars: 0 };
+    await registry.invoke("set_benefits_settings", { workspaceId: 1, ...base, annualBonusDollars: 0, annualStock401kDollars: 0 }, ctx);
+    const th0 = (await registry.invoke("compute_take_home", { workspaceId: 1 }, ctx)) as { grossCombinedDollars: number; annualTakeHomeDollars: number };
+    const ret0 = (await registry.invoke("compute_retirement", { workspaceId: 1 }, ctx)) as { annualContributionDollars: number };
+
+    await registry.invoke("set_benefits_settings", { workspaceId: 1, ...base, annualBonusDollars: 10_000, annualStock401kDollars: 5_000 }, ctx);
+    const th1 = (await registry.invoke("compute_take_home", { workspaceId: 1 }, ctx)) as typeof th0 & { bonusDollars: number; stock401kDollars: number };
+    const ret1 = (await registry.invoke("compute_retirement", { workspaceId: 1 }, ctx)) as typeof ret0;
+
+    expect(th1.grossCombinedDollars).toBe(th0.grossCombinedDollars + 10_000);
+    expect(th1.bonusDollars).toBe(10_000);
+    expect(th1.stock401kDollars).toBe(5_000);
+    const cashDelta = th1.annualTakeHomeDollars - th0.annualTakeHomeDollars;
+    expect(cashDelta).toBeGreaterThan(5_000); // bonus after tax, no stock
+    expect(cashDelta).toBeLessThan(10_000);
+    expect(ret1.annualContributionDollars).toBe(ret0.annualContributionDollars + 5_000);
+  });
 
   it("compute_sensitivity: single-filer workspace uses per-cell filing (s=0 single, s>0 MFJ)", async () => {
     // Filing is "single" by default in the test fake. The grid models a

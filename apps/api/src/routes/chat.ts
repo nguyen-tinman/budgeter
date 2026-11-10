@@ -46,6 +46,8 @@ import {
   estimateStringTokens,
   takeHome,
   resolveWithholdingsByOwner,
+  workspaceBenefitsAnnual,
+  withNontaxableStipends,
   round2,
   CUSTOM_PAGE_GUIDE,
   type ToolCtx,
@@ -401,6 +403,8 @@ export function summarizeAction(toolName: string, args: unknown): string {
       ).replace(/\s+/g, " ").trim();
     case "set_sensitivity_settings":
       return `Set sensitivity grid ranges for workspace #${a.workspaceId}`;
+    case "set_benefits_settings":
+      return `Set health premium & stipends for workspace #${a.workspaceId}`;
     case "update_tax_settings":
       return `Update tax settings for workspace #${a.workspaceId}${
         a.filing ? ` (filing ${a.filing})` : ""
@@ -476,6 +480,8 @@ const TOOL_AFFECTS: Readonly<Record<string, readonly string[]>> = {
   // (the Planning page currently reloads on navigation rather than
   // subscribing to onInvalidate, so this mapping is forward-compatible).
   set_sensitivity_settings: ["retirement"],
+  // Health premium and stipends enter the take-home calc.
+  set_benefits_settings: ["takeHome"],
   set_tax_table: ["takeHome"],
   // Tax settings feed both the take-home calc and the retirement projection's
   // effective-withdrawal-rate leg.
@@ -641,6 +647,7 @@ Rules:
 Picking the right tool — these pairs look alike and are not:
 - get_retirement_settings = the INPUTS (age, growth rate, Roth split). compute_retirement = the PROJECTION (year-by-year balances). To draw or discuss a retirement chart you need compute_retirement; the settings alone contain no series.
 - get_sensitivity_settings = the stored axis ranges. compute_sensitivity = the actual grid of results.
+- get_benefits_settings = a workspace's health premium, stipends, bonus and 401k stock (inputs). They are already applied inside compute_take_home — don't add them again.
 - EXPENSES vs TRANSACTIONS are different universes. Expenses (list_expenses, add_expense) are the user's recurring budget lines inside ONE workspace. Transactions (search_transactions, query_transactions, top_merchants, compute_category_baselines) are imported bank rows and are GLOBAL — not workspace-scoped. "What do I spend on groceries?" means expenses; "what did I actually pay at Safeway in March?" means transactions.
 - import_tax_table = validate then write (use this). set_tax_table = raw upsert with no validation.
 - compute_budget_summary answers "how do my finances look?" in ONE call — prefer it over calling list_expenses + list_incomes + compute_take_home separately.
@@ -1088,11 +1095,14 @@ function chatTakeHome(
     .reduce((s, i) => s + i.grossAnnualDollars, 0);
   const hasSpouse = spouseGross > 0 || settings.filing === "mfj";
   const wh = resolveWithholdingsByOwner(ctx.savings.list(workspaceId), primaryGross, spouseGross);
-  return takeHome({
+  // Same benefits handling as compute_take_home (health premium pre-tax,
+  // taxable stipends + bonus on primary wages, non-taxable stipends into cash).
+  const benefits = workspaceBenefitsAnnual(ctx, workspaceId);
+  const th = takeHome({
     primary: {
-      grossAnnualDollars: primaryGross,
+      grossAnnualDollars: primaryGross + benefits.extraWagesDollars,
       pretax401kDollars: wh.primary.pretaxAnnualDollars,
-      pretaxHealthDollars: 0,
+      pretaxHealthDollars: benefits.healthPremiumDollars,
       postTaxPayrollDollars: wh.primary.postTaxPayrollAnnualDollars,
     },
     spouse: hasSpouse
@@ -1106,6 +1116,7 @@ function chatTakeHome(
     settings,
     tables,
   });
+  return withNontaxableStipends(th, benefits.nontaxableStipendsDollars);
 }
 
 function fmtUSD(dollars: number): string {

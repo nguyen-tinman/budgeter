@@ -11,7 +11,10 @@ export type { SavingsAccountType, EmployerMatchKind, TaxTreatment };
 // pulling statement_parser.ts → node:fs.readFileSync into the browser bundle.
 // The barrel (@budgetkit/core) re-exports everything including server-only
 // Node modules; the retirement_projector subpath is browser-safe.
-export { effectiveMonthlyContributionDollars } from "@budgetkit/core/retirement_projector";
+export {
+  effectiveMonthlyContributionDollars,
+  resolveContributionSplit,
+} from "@budgetkit/core/retirement_projector";
 // account_tax is browser-safe (pure classification math); used by the savings
 // UI to show/override how each account's contributions flow through pay.
 export { accountTaxTreatment, resolveTreatment, TAX_TREATMENTS } from "@budgetkit/core/account_tax";
@@ -44,6 +47,8 @@ export type ToolName =
   | "compute_sensitivity"
   | "get_sensitivity_settings"
   | "set_sensitivity_settings"
+  | "get_benefits_settings"
+  | "set_benefits_settings"
   | "list_statements"
   | "catalogue_expenses"
   | "auto_categorize_expenses"
@@ -180,6 +185,22 @@ export interface SensitivitySettings {
   spouseHighDollars: number;
 }
 
+/** Per-workspace pay-package inputs (health premium, stipends) applied by
+ *  compute_take_home. A missing row (null) means all zero. */
+export interface BenefitsSettings {
+  workspaceId: number;
+  /** Employee share of the health premium per MONTH, withheld pre-tax. */
+  healthPremiumMonthlyDollars: number;
+  /** Stipends paid through payroll and taxed as wages, per YEAR. */
+  taxableStipendsAnnualDollars: number;
+  /** Tax-free reimbursements / allowances, per YEAR. */
+  nontaxableStipendsAnnualDollars: number;
+  /** Expected annual cash bonus, taxed as wages. */
+  annualBonusDollars: number;
+  /** Employer stock contributed into the 401k per YEAR (not taxed now, not cash). */
+  annualStock401kDollars: number;
+}
+
 export interface Workspace {
   id: number;
   name: string;
@@ -232,6 +253,15 @@ export interface TakeHome {
   payrollPretaxDollars: number;
   payrollPostTaxDollars: number;
   fromCashContribDollars: number;
+  /** Benefits applied (annual, from benefits_settings): health premium deducted
+   *  pre-tax; taxable stipends included in gross; non-taxable stipends added to
+   *  take-home. */
+  healthPremiumDollars: number;
+  taxableStipendsDollars: number;
+  nontaxableStipendsDollars: number;
+  /** Annual bonus (included in gross) and employer 401k stock (not in take-home). */
+  bonusDollars: number;
+  stock401kDollars: number;
 }
 
 /** One marginal bracket as returned by list_tax_tables. `upTo` is the upper
@@ -694,6 +724,11 @@ export const api = {
     spouseLowDollars: number;
     spouseHighDollars: number;
   }) => invoke<{ saved: boolean }>("set_sensitivity_settings", input),
+
+  getBenefitsSettings: (workspaceId: number) =>
+    invoke<BenefitsSettings | null>("get_benefits_settings", { workspaceId }),
+  setBenefitsSettings: (input: BenefitsSettings) =>
+    invoke<{ saved: boolean }>("set_benefits_settings", input),
 
   listStatements: () =>
     invoke<{ files: StatementFile[] }>("list_statements"),

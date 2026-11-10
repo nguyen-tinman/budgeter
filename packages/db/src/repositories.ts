@@ -3,6 +3,7 @@
 
 import type {
   AuditLogRepo,
+  BenefitsRepo,
   CustomPageRepo,
   ExpenseRepo,
   IncomeRepo,
@@ -174,6 +175,19 @@ function workspaceRepo(db: DatabaseSync): WorkspaceRepo {
            SELECT ?, primary_low_dollars, primary_high_dollars,
                   spouse_low_dollars, spouse_high_dollars
              FROM sensitivity_settings WHERE workspace_id = ?`,
+        ).run(newId, srcId);
+
+        // benefits_settings is optional — a cloned scenario starts from the
+        // source's health premium and stipends (the usual "new offer" edit).
+        db.prepare(
+          `INSERT INTO benefits_settings
+             (workspace_id, health_premium_monthly_dollars,
+              taxable_stipends_annual_dollars, nontaxable_stipends_annual_dollars,
+              annual_bonus_dollars, annual_stock_401k_dollars)
+           SELECT ?, health_premium_monthly_dollars,
+                  taxable_stipends_annual_dollars, nontaxable_stipends_annual_dollars,
+                  annual_bonus_dollars, annual_stock_401k_dollars
+             FROM benefits_settings WHERE workspace_id = ?`,
         ).run(newId, srcId);
 
         db.prepare("COMMIT").run();
@@ -609,6 +623,58 @@ function sensitivityRepo(db: DatabaseSync): SensitivityRepo {
           args.primaryHighDollars,
           args.spouseLowDollars,
           args.spouseHighDollars,
+        );
+      return { saved: Number(r.changes) > 0 };
+    },
+  };
+}
+
+function benefitsRepo(db: DatabaseSync): BenefitsRepo {
+  return {
+    get: (workspaceId) =>
+      (db
+        .prepare(
+          `SELECT workspace_id AS workspaceId,
+                  health_premium_monthly_dollars AS healthPremiumMonthlyDollars,
+                  taxable_stipends_annual_dollars AS taxableStipendsAnnualDollars,
+                  nontaxable_stipends_annual_dollars AS nontaxableStipendsAnnualDollars,
+                  annual_bonus_dollars AS annualBonusDollars,
+                  annual_stock_401k_dollars AS annualStock401kDollars
+             FROM benefits_settings WHERE workspace_id = ?`,
+        )
+        .get(workspaceId) as ReturnType<BenefitsRepo["get"]>) ?? null,
+    set: (args) => {
+      const amounts = {
+        healthPremiumMonthlyDollars: args.healthPremiumMonthlyDollars,
+        taxableStipendsAnnualDollars: args.taxableStipendsAnnualDollars,
+        nontaxableStipendsAnnualDollars: args.nontaxableStipendsAnnualDollars,
+        annualBonusDollars: args.annualBonusDollars,
+        annualStock401kDollars: args.annualStock401kDollars,
+      };
+      for (const [k, v] of Object.entries(amounts)) {
+        if (!Number.isFinite(v) || v < 0) throw new Error(`${k} must be a number >= 0 (got ${v})`);
+      }
+      const r = db
+        .prepare(
+          `INSERT INTO benefits_settings
+             (workspace_id, health_premium_monthly_dollars,
+              taxable_stipends_annual_dollars, nontaxable_stipends_annual_dollars,
+              annual_bonus_dollars, annual_stock_401k_dollars)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workspace_id) DO UPDATE SET
+              health_premium_monthly_dollars = excluded.health_premium_monthly_dollars,
+              taxable_stipends_annual_dollars = excluded.taxable_stipends_annual_dollars,
+              nontaxable_stipends_annual_dollars = excluded.nontaxable_stipends_annual_dollars,
+              annual_bonus_dollars = excluded.annual_bonus_dollars,
+              annual_stock_401k_dollars = excluded.annual_stock_401k_dollars`,
+        )
+        .run(
+          args.workspaceId,
+          round2(amounts.healthPremiumMonthlyDollars),
+          round2(amounts.taxableStipendsAnnualDollars),
+          round2(amounts.nontaxableStipendsAnnualDollars),
+          round2(amounts.annualBonusDollars),
+          round2(amounts.annualStock401kDollars),
         );
       return { saved: Number(r.changes) > 0 };
     },
@@ -1305,6 +1371,7 @@ export function buildToolCtx(
     savings: savingsRepo(db),
     retirement: retirementRepo(db),
     sensitivity: sensitivityRepo(db),
+    benefits: benefitsRepo(db),
     categories: categoriesRepo(db),
     transactions: transactionRepo(db),
     statementImports: statementImportsRepo(db),

@@ -77,6 +77,9 @@
   // why the filter appeared to do nothing.)
   let expenseCostMin = $state<number | null>(null);
   let expenseCostMax = $state<number | null>(null);
+  // One-time payments are hidden by default (view only — they stay in the
+  // data). Picking "one_time" in the frequency filter shows them regardless.
+  let hideOneTime = $state(true);
 
   // Sort controls for the expenses table. "category" keys off the resolved
   // category name (uncategorized last) so same-category rows — e.g. everything
@@ -235,7 +238,10 @@
         expenseCostMaxDollars === null ||
         Number.isNaN(expenseCostMaxDollars) ||
         e.amountDollars <= expenseCostMaxDollars;
+      const oneTimeOk =
+        !hideOneTime || e.frequency !== "one_time" || expenseFreqFilter === "one_time";
       return (
+        oneTimeOk &&
         (!q || e.label.toLowerCase().includes(q)) &&
         (expenseCategoryFilter === null || e.categoryId === expenseCategoryFilter) &&
         (expenseFreqFilter === null || e.frequency === expenseFreqFilter) &&
@@ -247,6 +253,7 @@
     })
   );
   const filteredMonthly = $derived(monthlyExpenseTotal(filteredExpenses));
+  const oneTimeCount = $derived(expenses.filter((e) => e.frequency === "one_time").length);
 
   // Sort the filtered rows by the chosen key/direction. Category sorts by the
   // resolved category name; uncategorized rows use a "~" sentinel so they fall
@@ -928,6 +935,15 @@
           title="Group same-merchant lines into one collapsible row (view only — your expenses aren't changed)"
           onclick={() => (groupByMerchant = !groupByMerchant)}
         >Group by merchant</button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          class:bk-btn-primary={hideOneTime}
+          aria-pressed={hideOneTime}
+          data-testid="expense-hide-one-time"
+          title="Hide one-time payments from this list (view only — your expenses aren't changed)"
+          onclick={() => (hideOneTime = !hideOneTime)}
+        >Hide one-time ({oneTimeCount})</button>
         {#if groupByMerchant}
           <button type="button" class="bk-btn bk-btn-sm bk-btn-ghost" data-testid="expense-expand-all" onclick={expandAllMerchants}>Expand all</button>
           <button type="button" class="bk-btn bk-btn-sm bk-btn-ghost" data-testid="expense-collapse-all" onclick={collapseAllMerchants}>Collapse all</button>

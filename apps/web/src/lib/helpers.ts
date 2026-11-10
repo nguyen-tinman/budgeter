@@ -240,6 +240,48 @@ export const HELP_TOPICS: Record<string, HelpTopic> = {
   },
 
   // ── Planning / scenarios ────────────────────────────────────────────
+  "annual-bonus": {
+    title: "Annual bonus",
+    body: "Expected yearly cash bonus. Taxed as wages on the primary filer (income tax + FICA) and included in take-home; it doesn't change what a %-of-salary 401k contribution resolves against.",
+    immediate: "gross += benefits.annualBonusDollars",
+    final: "benefits_settings — the per-workspace input on this page",
+  },
+  "stock-401k": {
+    title: "Annual stock → 401k",
+    body: "Employer stock contributed into your 401k each year. It isn't taxed now and isn't cash, so take-home is unchanged; it adds to the retirement projection's annual contribution and to package value.",
+    immediate: "retirement.annualContribution += benefits.annualStock401kDollars",
+    final: "benefits_settings — the per-workspace input on this page",
+  },
+  "health-premium": {
+    title: "Health premium",
+    body: "Your share of the health insurance premium, withheld pre-tax (Section 125). It lowers federal + CA taxable income and FICA/SDI wages, and comes out of take-home.",
+    immediate: "benefits.healthPremiumMonthlyDollars × 12 → pretax deduction in computeTakeHome",
+    final: "benefits_settings — the per-workspace input on this page",
+  },
+  "stipends": {
+    title: "Stipends",
+    body: "Taxable stipends (paid through payroll) are added to the primary filer's taxed wages, so they're taxed like salary — but they don't change what a %-of-salary 401k contribution resolves against. Non-taxable stipends (reimbursements) are added straight to take-home.",
+    immediate: "gross += taxableStipends; takeHome += nontaxableStipends",
+    final: "benefits_settings — the per-workspace inputs on this page",
+  },
+  "retirement-contribs": {
+    title: "Retirement contributions",
+    body: "Your annual employee contribution to each account type, plus the employer match, pulled from this workspace's savings accounts (Budget page). %-of-salary contributions and matches resolve against the owning filer's taxed salary.",
+    immediate: "Σ resolveContributionSplit(savings row, owner's taxed gross).employeeMonthly × 12, grouped by accountType; employer match = Σ employerMonthly × 12",
+    final: "savings_items — monthly $ or %-of-salary, employer match kind/value, filing role",
+  },
+  "monthly-take-home": {
+    title: "Monthly take-home",
+    body: "Cash that lands in your account each month, after taxes, payroll retirement (401k/HSA, Roth 401k) and the health premium, plus any non-taxable stipends.",
+    immediate: "(gross − fed − CA − FICA − SDI − pretax payroll − health premium − post-tax payroll + non-taxable stipends) ÷ 12",
+    final: "incomes + tax_tables + savings_items + benefits_settings",
+  },
+  "package-value": {
+    title: "Package value",
+    body: "A yearly figure for comparing offers: everything the job pays you or puts away for you, less what you pay for health insurance. Employer-paid premiums and equity aren't included.",
+    immediate: "gross (incl. taxable stipends + bonus) + non-taxable stipends + employer match + 401k stock − health premium",
+    final: "incomes + benefits_settings + savings_items (employer match)",
+  },
   "delta-vs-base": {
     title: "Δ vs base",
     body: "Difference in monthly remaining between this workspace and the base (Current) workspace.",

@@ -330,6 +330,30 @@ export interface SensitivityRepo {
   }): { saved: boolean };
 }
 
+/** Per-workspace pay-package inputs beyond salary and savings rows (migration
+ *  013), so a scenario can model a whole job offer. All floating-point DOLLARS. */
+export interface BenefitsSettings {
+  workspaceId: number;
+  /** Employee share of the health premium, withheld pre-tax, per MONTH. */
+  healthPremiumMonthlyDollars: number;
+  /** Stipends paid through payroll and taxed as wages, per YEAR. */
+  taxableStipendsAnnualDollars: number;
+  /** Tax-free reimbursements / allowances, per YEAR. */
+  nontaxableStipendsAnnualDollars: number;
+  /** Expected annual cash bonus, taxed as wages. */
+  annualBonusDollars: number;
+  /** Employer stock contributed into the 401k per YEAR (not taxed now, not cash). */
+  annualStock401kDollars: number;
+}
+
+/** Same get-returns-null / set-upserts shape as SensitivityRepo. A missing row
+ *  means every amount is 0. */
+export interface BenefitsRepo {
+  get(workspaceId: number): BenefitsSettings | null;
+  /** Upserts the row. Validates every amount is a finite number >= 0. */
+  set(args: BenefitsSettings): { saved: boolean };
+}
+
 /** Public-page fetcher for the LLM to "browse" authoritative tax sources.
  *  Implementations enforce a host allowlist + HTTPS + size cap so the LLM
  *  can't be coerced (via prompt injection from page content) into hitting
@@ -570,6 +594,7 @@ export interface ToolCtx {
   savings: SavingsRepo;
   retirement: RetirementRepo;
   sensitivity: SensitivityRepo;
+  benefits: BenefitsRepo;
   categories: CategoriesRepo;
   transactions: TransactionRepo;
   statementImports: StatementImportsRepo;
