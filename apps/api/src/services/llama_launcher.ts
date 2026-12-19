@@ -7,12 +7,13 @@
 // binary. Production passes child_process.spawn.
 
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { createServer } from "node:net";
 import { cpus } from "node:os";
 import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createLlamaClient, type LlamaClient } from "./llama_client.js";
+import { createLlamaClient, type ChatRequest, type LlamaClient } from "./llama_client.js";
+import { ensurePromptPrefixCached } from "./llama_prompt_cache.js";
 import { appendDiagnosticLog } from "./diag_log.js";
 
 /**
@@ -256,14 +257,24 @@ let gpuCache: GpuInfo | null | undefined;
  * what we probe and what actually loads.
  *
  * Returns the largest device by free VRAM, or null when there is no GPU, the
- * binary is missing, or the probe fails for any reason. Cached for the process
- * lifetime: it costs a subprocess and the answer does not change usefully.
+ * binary is missing, or the probe fails for any reason.
+ *
+ * A successful or failed probe of an installed binary is cached for the
+ * process lifetime: it costs a subprocess and the answer does not change
+ * usefully. A missing binary is NOT cached — `/api/llama/models` runs this
+ * before first-run setup has unpacked llama-server, and treating that as a
+ * permanent "no GPU" would keep recommending the CPU model and disable MTP
+ * after the binary lands. Call `resetGpuCache()` after the updater installs
+ * or replaces the binary so a prior failed probe is also forgotten.
  */
-export function detectGpu(binPath = findInstalledLlamaServer()): GpuInfo | null {
+export function detectGpu(
+  binPath = findInstalledLlamaServer(),
+  spawnProbe: typeof spawnSync = spawnSync,
+): GpuInfo | null {
   if (gpuCache !== undefined) return gpuCache;
-  if (!binPath) return (gpuCache = null);
+  if (!binPath) return null;
   try {
-    const res = spawnSync(binPath, ["--list-devices"], {
+    const res = spawnProbe(binPath, ["--list-devices"], {
       encoding: "utf8",
       timeout: 10_000,
       windowsHide: true,
@@ -716,6 +727,12 @@ export interface LlamaProfile {
    *  "auto" picks 4. For a single-user app we only need 1 — the extra slots
    *  reserve KV cache + recurrent state we never use. */
   nParallel?: number;
+  /**
+   * `--slot-save-path`. Directory llama-server uses for POST /slots/{id}?action=save|restore.
+   * Must already exist at spawn (b10456 throws `not a directory`). Default is
+   * `data/llama-prompt-cache/` under the project root.
+   */
+  slotSavePath?: string;
   // Sampler defaults are passed via --sampling-config on llama-server, or
   // sent per-request via the chat API. We keep them on the profile for
   // future per-profile request defaults.
@@ -736,6 +753,16 @@ export interface LaunchResult {
 }
 
 export type SpawnFn = typeof nodeSpawn;
+
+/** On-disk slot KV directory. llama-server b10456 requires this path to
+ *  exist before `--slot-save-path` is accepted. */
+export function defaultPromptCacheDir(): string {
+  return fromProjectRoot("data/llama-prompt-cache");
+}
+
+export function resolveSlotSavePath(profile: LlamaProfile): string {
+  return profile.slotSavePath ?? defaultPromptCacheDir();
+}
 
 /** Construct the CLI args for llama-server from a profile. Pure. */
 export function buildArgs(profile: LlamaProfile): string[] {
@@ -807,6 +834,10 @@ export function buildArgs(profile: LlamaProfile): string[] {
   if (profile.nParallel !== undefined) {
     args.push("--parallel", String(profile.nParallel));
   }
+  // Confirmed on llama-server b10456 `--help`: `--slot-save-path PATH`
+  // enables POST /slots/{id}?action=save|restore. `--slots` (GET /slots)
+  // is already default-on and is not required for save/restore.
+  args.push("--slot-save-path", resolveSlotSavePath(profile));
   // Sampler defaults — server-level fallback. Per-request values from
   // /api/chat or the OpenAI-compatible body will still override these.
   args.push("--temp", String(profile.temperature));
@@ -832,6 +863,14 @@ export interface LauncherOptions {
    *  Defaults to a real on-disk check; tests inject presence so the fallback
    *  policy can be exercised without multi-GB files. */
   modelPresent?: PresenceFn;
+  /** Override warmup prompt construction (tests). Production loads
+   *  `wrappedSystemPrompt` + `chatRequestOptions` from the chat route. */
+  promptCache?: {
+    getSystemPrompt?: () => string | Promise<string>;
+    getRequestDefaults?: () =>
+      | Omit<ChatRequest, "messages">
+      | Promise<Omit<ChatRequest, "messages">>;
+  };
 }
 
 export class LlamaLauncher {
@@ -1072,6 +1111,20 @@ export class LlamaLauncher {
     this.profile = profile;
     this.status = "starting";
     this.lastError = null;
+    // b10456: `--slot-save-path` is rejected unless PATH is already a
+    // directory (`not a directory: …` at parse time). Create it first so a
+    // missing cache dir cannot take down the launch.
+    const cacheDir = resolveSlotSavePath(profile);
+    try {
+      mkdirSync(cacheDir, { recursive: true });
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[llama-launcher] could not create slot-save-path ${cacheDir}: ${(err as Error).message}`,
+      );
+    }
+    profile = { ...profile, slotSavePath: cacheDir };
+    this.profile = profile;
     const args = buildArgs(profile);
     appendDiagnosticLog(
       "llama",
@@ -1111,7 +1164,33 @@ export class LlamaLauncher {
     while (Date.now() < deadline) {
       if (!this.proc) break;
       const h = await client.health();
+      // health() treats llama-server /health 503 (GGUF still loading) as
+      // not ready. Do not warm/restore until that probe is actually ok —
+      // otherwise both 503 and the slot tape are wasted.
       if (h.ok) {
+        try {
+          const cache = await ensurePromptPrefixCached({
+            client,
+            profile: { ...profile, slotSavePath: cacheDir },
+            getSystemPrompt: this.opts.promptCache?.getSystemPrompt,
+            getRequestDefaults: this.opts.promptCache?.getRequestDefaults,
+          });
+          if (cache.action !== "skipped") {
+            // eslint-disable-next-line no-console
+            console.log(
+              `[llama-launcher] prompt-prefix cache ${cache.action}` +
+                (cache.reason ? ` (${cache.reason})` : ""),
+            );
+          } else if (cache.reason) {
+            // eslint-disable-next-line no-console
+            console.warn(`[llama-launcher] prompt-prefix cache skipped: ${cache.reason}`);
+          }
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[llama-launcher] prompt-prefix cache skipped: ${err instanceof Error ? err.message : err}`,
+          );
+        }
         this.status = "ready";
         return { status: "ready", url: this.resolveUrl(), pid: proc.pid ?? null };
       }
@@ -1314,6 +1393,7 @@ export function defaultProfile(
     // so "off" is specType "none".
     specDraftNMax: speculation.specDraftNMax,
     nParallel: 1,
+    slotSavePath: defaultPromptCacheDir(),
     // K2-Horizon-3.7B recommended sampler defaults (IFM README / generation_config.json):
     //   temperature=1.0, top_p=0.95, top_k=0 (disabled), min_p=0.0, repeat_penalty=1.0.
     temperature: 1.0,

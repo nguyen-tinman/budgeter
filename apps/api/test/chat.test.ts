@@ -4,16 +4,20 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { Hono } from "hono";
-import type {
-  ChatRequest,
-  ChatResponse,
-  ChatStreamChunk,
-  LlamaClient,
+import {
+  toolsToOpenAi,
+  type ChatRequest,
+  type ChatResponse,
+  type ChatStreamChunk,
+  type LlamaClient,
 } from "../src/services/llama_client.js";
+import { buildStaticPrefixWarmupRequest } from "../src/services/llama_prompt_cache.js";
 import {
   buildSystemMessage,
+  buildContextMessage,
+  customPageAuthoringBlock,
   escapeForDataBlock,
   COMPACTION_THRESHOLD_TOKENS,
   CHARS_PER_TOKEN,
@@ -21,7 +25,11 @@ import {
   isContextOverflowError,
   overflowTokensFromError,
   compactInFlight,
+  CONTEXT_MESSAGE_ROLE,
+  wrappedSystemPrompt,
+  chatRequestOptions,
 } from "../src/routes/chat.js";
+import { ALL_TOOLS, CUSTOM_PAGE_GUIDE } from "@budgetkit/core";
 
 // Chars of message content guaranteed to exceed the compaction threshold,
 // derived from the live budget so these tests don't drift when the context
@@ -64,6 +72,7 @@ beforeEach(async () => {
   const cfg = defaultDbConfig();
   rmSync(cfg.path, { force: true });
   for (const side of ["-wal", "-shm"]) rmSync(`${cfg.path}${side}`, { force: true });
+  rmSync(resolve(dirname(cfg.path), "undo"), { recursive: true, force: true });
   // The approved-action replay guard is module state that outlives the DB
   // reset; clear it so cases can't leak keys into one another.
   resetApprovedActionReplayGuard();
@@ -515,20 +524,23 @@ describe("POST /api/chat — auto-compaction", () => {
     // summarization transcript — those go to the main turn instead.
     expect(summCall!.messages[1]!.content).not.toMatch(/turn 32:/);
 
-    // Main turn: a static system head plus one situational block, with the
-    // kept-recent tail (8 entries) between them and the new user message.
+    // Main turn: exactly one system head, plus a non-system situational
+    // block, with the kept-recent tail (8 entries) between them and the
+    // new user message.
     const systemMsgs = mainCall!.messages.filter((m) => m.role === "system");
-    expect(systemMsgs).toHaveLength(2);
-    const userAsstMsgs = mainCall!.messages.filter(
-      (m) => m.role === "user" || m.role === "assistant",
+    expect(systemMsgs).toHaveLength(1);
+    const conversation = mainCall!.messages.filter(
+      (m) =>
+        (m.role === "user" || m.role === "assistant") &&
+        !String(m.content).includes("<PRIOR_CONVERSATION_SUMMARY>"),
     );
     // 8 kept-recent + 1 new user message = 9.
-    expect(userAsstMsgs).toHaveLength(9);
-    // The merged system message must include the fresh priorSummary
-    // wrapped in its delimited block.
-    const situational = String(systemMsgs[1]!.content);
-    expect(situational).toMatch(/<PRIOR_CONVERSATION_SUMMARY>/);
-    expect(situational).toMatch(/Earlier turns covered/);
+    expect(conversation).toHaveLength(9);
+    const situational = mainCall!.messages.find((m) =>
+      String(m.content).includes("<PRIOR_CONVERSATION_SUMMARY>"),
+    );
+    expect(situational?.role).toBe(CONTEXT_MESSAGE_ROLE);
+    expect(String(situational!.content)).toMatch(/Earlier turns covered/);
   });
 
   it("caps the emitted priorSummary when the summarizer returns an over-budget summary (B5)", async () => {
@@ -604,8 +616,8 @@ describe("POST /api/chat — auto-compaction", () => {
     // guard must travel in the SAME message as the untrusted text it governs.
     expect(client.calls).toHaveLength(1);
     const systemMsgs = client.calls[0]!.messages.filter((m) => m.role === "system");
-    expect(systemMsgs).toHaveLength(2);
-    const sys = systemMsgs.map((m) => String(m.content)).join("\n\n");
+    expect(systemMsgs).toHaveLength(1);
+    const sys = assembledInstructions(client.calls[0]!.messages);
     expect(sys).toMatch(/<SYSTEM_PROMPT>/);
     expect(sys).toMatch(/<\/SYSTEM_PROMPT>/);
     expect(sys).toMatch(/<PRIOR_CONVERSATION_SUMMARY>/);
@@ -697,6 +709,54 @@ describe("buildSystemMessage — prompt-injection defense", () => {
     expect(sys).not.toMatch(/<WORKSPACE_DATA>/);
     expect(sys).not.toMatch(/<PRIOR_CONVERSATION_SUMMARY>/);
     expect(sys).toMatch(/You are BudgetKit's assistant/);
+  });
+});
+
+describe("custom-page authoring guide in the assembled context message", () => {
+  it("includes CUSTOM_PAGE_GUIDE on a first authoring ask, even when the page is healthy", () => {
+    const authoring = customPageAuthoringBlock({
+      userText: "Create a custom page that charts grocery/food spend by week",
+      status: null,
+    });
+    expect(authoring).toBe(CUSTOM_PAGE_GUIDE);
+    const ctx = buildContextMessage({ customPageAuthoring: authoring });
+    expect(ctx).toContain("<CUSTOM_PAGE_AUTHORING>");
+    expect(ctx).toContain("CUSTOM PAGE AUTHORING GUIDE");
+    expect(ctx).toContain("RENDER CONTRACT");
+  });
+
+  it("also fires for a draw-me / bar-chart authoring ask", () => {
+    const authoring = customPageAuthoringBlock({
+      userText: "Draw me a custom page with a bar chart of top 10 merchants",
+      status: { state: "blank", reportedAt: "2026-01-01T00:00:00Z" },
+    });
+    expect(authoring).toBe(CUSTOM_PAGE_GUIDE);
+    expect(buildContextMessage({ customPageAuthoring: authoring })).toContain(
+      "CUSTOM PAGE AUTHORING GUIDE",
+    );
+  });
+
+  it("omits the guide for a plain leftover budget question", () => {
+    const authoring = customPageAuthoringBlock({
+      userText: "what's my leftover",
+      status: null,
+    });
+    expect(authoring).toBeNull();
+    const ctx = buildContextMessage({ customPageAuthoring: authoring });
+    expect(ctx).not.toContain("CUSTOM PAGE AUTHORING GUIDE");
+    expect(ctx).not.toContain("<CUSTOM_PAGE_AUTHORING>");
+  });
+
+  it("keeps the guide on a follow-up of the same authoring task", () => {
+    const authoring = customPageAuthoringBlock({
+      userText: "make the bars green",
+      status: { state: "ok", reportedAt: "2026-01-01T00:00:00Z" },
+      recentUserTexts: ["Draw me a custom page with a bar chart of top 10 merchants"],
+    });
+    expect(authoring).toBe(CUSTOM_PAGE_GUIDE);
+    expect(buildContextMessage({ customPageAuthoring: authoring })).toContain(
+      "CUSTOM PAGE AUTHORING GUIDE",
+    );
   });
 });
 
@@ -1167,18 +1227,31 @@ function capturingClient(responses: ChatResponse[]): {
   };
 }
 
-/** Everything the route told the model in system role on its first call.
- *  Joined because the prompt is deliberately split into a static head and a
- *  situational tail (see buildContextMessage) — these tests assert WHAT the
- *  model was told; the split itself is asserted in "prompt layout" below. */
+/** Static head + situational tail the route told the model. Joined because
+ *  the prompt is deliberately split (see buildContextMessage) — these tests
+ *  assert WHAT the model was told; the split itself is asserted in
+ *  "prompt layout" below. The tail is not system-role (Qwen 3.5 merge). */
+function assembledInstructions(messages: ChatRequest["messages"]): string {
+  return messages
+    .filter((m) => {
+      if (m.role === "system") return true;
+      const c = String(m.content ?? "");
+      return (
+        c.includes("<WORKSPACE_DATA>") ||
+        c.includes("<PRIOR_CONVERSATION_SUMMARY>") ||
+        c.includes("<CUSTOM_PAGE_STATUS>") ||
+        c.includes("<CUSTOM_PAGE_AUTHORING>")
+      );
+    })
+    .map((m) => String(m.content ?? ""))
+    .join("\n\n");
+}
+
 function firstSystemMessage(requests: ChatRequest[]): string {
   const first = requests[0];
   expect(first).toBeDefined();
   expect(first!.messages[0]?.role).toBe("system");
-  return first!.messages
-    .filter((m) => m.role === "system")
-    .map((m) => String(m.content ?? ""))
-    .join("\n\n");
+  return assembledInstructions(first!.messages);
 }
 
 describe("buildWorkspaceSummary — truncation preserves every header line", () => {
@@ -1709,7 +1782,8 @@ describe("prompt layout — prompt-cache prefix stability", () => {
     // so the whole conversation ahead of it stays inside the cached prefix.
     expect(msgs[msgs.length - 1]!.role).toBe("user");
     const situational = msgs[msgs.length - 2]!;
-    expect(situational.role).toBe("system");
+    expect(situational.role).toBe(CONTEXT_MESSAGE_ROLE);
+    expect(situational.role).not.toBe("system");
     expect(String(situational.content)).toContain("DistinctiveRentLabel");
   });
 
@@ -1726,10 +1800,7 @@ describe("prompt layout — prompt-cache prefix stability", () => {
       String(requests[0]!.messages[0]!.content),
     );
     // ...and the change did reach the model, in the tail.
-    const tail = requests[1]!.messages
-      .filter((m) => m.role === "system")
-      .map((m) => String(m.content))
-      .join("\n\n");
+    const tail = assembledInstructions(requests[1]!.messages);
     expect(tail).toContain("AddedBetweenTurns");
   });
 
@@ -1758,8 +1829,32 @@ describe("prompt layout — prompt-cache prefix stability", () => {
 
     const msgs = requests[0]!.messages;
     expect(String(msgs[0]!.content)).not.toContain("PostApprovalLabel");
-    const situational = msgs.filter((m) => m.role === "system").at(-1)!;
-    expect(String(situational.content)).toContain("PostApprovalLabel");
+    const situational = msgs.find((m) => String(m.content).includes("PostApprovalLabel"));
+    expect(situational?.role).toBe(CONTEXT_MESSAGE_ROLE);
+    expect(situational?.role).not.toBe("system");
+  });
+
+  it("warmup leading system + tools + kwargs is a prefix of a live first turn with context", async () => {
+    // First turn, empty history, workspace + page-status context present —
+    // the shape that used to be [system, system, user] and got merged.
+    const { client, requests } = recordingClient([asstText("ok")]);
+    const app = await freshApp(client);
+    await seedExpense("PrefixCheckRent", 2000);
+    await send(app, "hi");
+
+    const live = requests[0]!;
+    const warmup = buildStaticPrefixWarmupRequest(wrappedSystemPrompt(), chatRequestOptions());
+    expect(live.messages[0]).toEqual(warmup.messages[0]);
+    expect(live.messages.filter((m) => m.role === "system")).toHaveLength(1);
+    expect(live.messages[1]?.role).not.toBe("system");
+    expect(live.tools).toEqual(warmup.tools);
+    expect(live.tools).toEqual(toolsToOpenAi(ALL_TOOLS));
+    expect(live.chat_template_kwargs).toEqual(warmup.chat_template_kwargs);
+    const context = live.messages.find(
+      (m, i) => i > 0 && String(m.content).includes("PrefixCheckRent"),
+    );
+    expect(context).toBeDefined();
+    expect(context!.role).toBe(CONTEXT_MESSAGE_ROLE);
   });
 });
 
@@ -1905,7 +2000,7 @@ describe("compactInFlight", () => {
     const history = [
       { role: "system" as const, content: "<SYSTEM_PROMPT>rules</SYSTEM_PROMPT>" },
       ...settled,
-      { role: "system" as const, content: "<WORKSPACE_DATA>numbers</WORKSPACE_DATA>" },
+      { role: CONTEXT_MESSAGE_ROLE, content: "<WORKSPACE_DATA>numbers</WORKSPACE_DATA>" },
       { role: "user" as const, content: "current question" },
       {
         role: "assistant" as const,
@@ -1967,5 +2062,148 @@ describe("compactInFlight", () => {
     await compactInFlight(prepared, summarizer);
     // Settled turns folded, tool result already tiny.
     expect(await compactInFlight(prepared, summarizer)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Undo snapshots are retained only when a turn actually mutates data.
+// A read-only question used to leave a snapshot (and ChatPanel's chat_log
+// write made the next question's hash differ), filling the ten-step stack
+// with turns that rewind unrelated manual edits.
+// ---------------------------------------------------------------------------
+
+describe("undo — chat turns keep snapshots only for successful mutations", () => {
+  it("discards the snapshot after a read-only question", async () => {
+    const app = await freshApp(stubClient([asstText("Hello!")]));
+    const res = await app.request("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "what's my budget look like" }),
+    });
+    expect(res.status).toBe(200);
+    const { listUndoSnapshots } = await import("@budgetkit/db");
+    expect(listUndoSnapshots()).toEqual([]);
+  });
+
+  it("discards after a read-only tool call, even when chat_log then changes", async () => {
+    const app = await freshApp(
+      stubClient([
+        asstToolCall("list_workspaces", {}),
+        asstText("You have 1 workspace."),
+        asstText("Still just Current."),
+      ]),
+    );
+    const first = await app.request("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "what workspaces do I have" }),
+    });
+    expect(first.status).toBe(200);
+
+    // ChatPanel persists the transcript after every turn, which changes the
+    // database hash. Hash-dedup therefore cannot collapse a second read-only
+    // question into the first snapshot.
+    await app.request("/api/chat/log", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [
+          { role: "user", text: "what workspaces do I have" },
+          { role: "assistant", text: "You have 1 workspace." },
+        ],
+      }),
+    });
+
+    const second = await app.request("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "and what is the name of the first one" }),
+    });
+    expect(second.status).toBe(200);
+
+    const { listUndoSnapshots } = await import("@budgetkit/db");
+    expect(listUndoSnapshots()).toEqual([]);
+  });
+
+  it("does not keep a snapshot for a pending (unexecuted) mutation", async () => {
+    const app = await freshApp(
+      stubClient([
+        asstToolCall("add_expense", {
+          workspaceId: 1,
+          label: "ShouldNotSnapshot",
+          amountDollars: 10,
+          frequency: "monthly",
+        }),
+      ]),
+    );
+    const res = await app.request("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "add a $10 expense" }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { pendingActions?: unknown[] };
+    expect(body.pendingActions).toHaveLength(1);
+    const { listUndoSnapshots } = await import("@budgetkit/db");
+    expect(listUndoSnapshots()).toEqual([]);
+  });
+
+  it("keeps a snapshot when an approved mutation lands, and undo reverts it", async () => {
+    const app = await freshApp(stubClient([asstText("Added TestUndoRent.")]));
+    const res = await app.request("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        message: "approve",
+        approvedActions: [
+          {
+            toolName: "add_expense",
+            args: { workspaceId: 1, label: "TestUndoRent", amountDollars: 900, frequency: "monthly" },
+          },
+        ],
+      }),
+    });
+    expect(res.status).toBe(200);
+
+    const { openDb, listUndoSnapshots, undoLastUserTurn } = await import("@budgetkit/db");
+    expect(listUndoSnapshots()).toHaveLength(1);
+    const db = openDb();
+    expect(
+      db.prepare("SELECT label FROM expenses WHERE label = ?").get("TestUndoRent"),
+    ).toBeDefined();
+
+    const undone = undoLastUserTurn();
+    expect(undone.restored).toBe(true);
+    expect(
+      db.prepare("SELECT label FROM expenses WHERE label = ?").get("TestUndoRent"),
+    ).toBeUndefined();
+  });
+
+  it("keeps a snapshot for an auto-applied set_custom_page write", async () => {
+    const pageArgs = {
+      action: "set",
+      title: "Undo me",
+      queries: [{ id: "food", tool: "query_transactions", args: { groupBy: "week" } }],
+      render: 'bk.note(root, "hi");',
+    };
+    const app = await freshApp(
+      stubClient([asstToolCall("set_custom_page", pageArgs), asstText("Built.")]),
+    );
+    const res = await app.request("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "build a page" }),
+    });
+    expect(res.status).toBe(200);
+    const { listUndoSnapshots } = await import("@budgetkit/db");
+    expect(listUndoSnapshots()).toHaveLength(1);
+  });
+
+  it("discards the snapshot after a read-only stream turn", async () => {
+    const app = await freshApp(streamClient([[deltaChunk("Just looking.", "stop")]]));
+    const events = await collectStream(app, { message: "how am I doing" });
+    expect(events.some((e) => e.event === "done")).toBe(true);
+    const { listUndoSnapshots } = await import("@budgetkit/db");
+    expect(listUndoSnapshots()).toEqual([]);
   });
 });

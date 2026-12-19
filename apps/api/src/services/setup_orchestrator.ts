@@ -34,6 +34,7 @@ import {
   MIN_LLAMA_BUILD,
   MODEL_REGISTRY,
   modelById,
+  resetGpuCache,
 } from "./llama_launcher.js";
 
 /** Default model id — the bundled K2-Horizon-3.7B (Q5_K_M). The URL + on-disk
@@ -107,6 +108,10 @@ async function runPipeline(opts: OrchestrateOptions): Promise<void> {
     beginStep1(`Already installed (${label}, b${existingBuild})`);
     updateStep1({ bytesDone: 1, bytesTotal: 1, percent: 100 });
     finishStep1(`Found existing ${label}-capable binary (b${existingBuild}) at ${existingBin}`);
+    // A /models probe may have run before this binary existed (or before a
+    // Vulkan build replaced a CPU-only one). Forget that reading so the next
+    // recommendation / launchProfile() call re-probes.
+    resetGpuCache();
   } else {
     if (existingBin && backendOk) {
       beginStep1(
@@ -140,6 +145,7 @@ async function runPipeline(opts: OrchestrateOptions): Promise<void> {
         },
       });
       finishStep1("Installed");
+      resetGpuCache();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       appendDiagnosticLog("setup", "error", `setup failed at step 1: ${msg}`);

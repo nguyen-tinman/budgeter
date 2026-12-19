@@ -8,7 +8,70 @@
 // We surface the raw response so /api/chat can fall back to "chat-only" mode
 // when no tool_calls show up after a system-prompt nudge.
 
+import { Agent, fetch as undiciFetch } from "undici";
 import type { JsonSchema, ToolDef } from "@budgetkit/core";
+
+/** Timeout policy for llama-server HTTP. Must stay the single source of
+ *  truth for both the chat-route AbortSignal wrappers and the undici
+ *  Agent below — Node's default headersTimeout is 300s, and llama-server
+ *  only writes response headers when a *blocking* completion finishes. */
+export const LLAMA_CALL_BASE_TIMEOUT_MS = 60_000;
+/** Per-reply-token allowance for blocking calls (~33 tok/s floor). */
+export const LLAMA_MS_PER_REPLY_TOKEN = 30;
+/** Streaming: max gap between chunks before the server is presumed dead. */
+export const LLAMA_STREAM_IDLE_TIMEOUT_MS = 60_000;
+/** Streaming: window for the FIRST chunk (prompt prefill). Matches the
+ *  launcher's startup health deadline. */
+export const LLAMA_STREAM_FIRST_CHUNK_TIMEOUT_MS = 180_000;
+/** Reply budget the chat route actually requests. The blocking fetch
+ *  dispatcher is sized for this so a 16k-token CPU completion cannot die
+ *  at undici's 300s default. */
+export const LLAMA_REPLY_TOKEN_CEILING = 16_384;
+
+/** Wall-clock ceiling for a BLOCKING llama call expected to emit up to
+ *  `maxTokens` reply tokens. */
+export function llamaCallTimeoutMs(maxTokens: number): number {
+  return LLAMA_CALL_BASE_TIMEOUT_MS + maxTokens * LLAMA_MS_PER_REPLY_TOKEN;
+}
+
+/** Options passed to the blocking-completion Agent. Exported so tests can
+ *  assert the timeouts without poking undici internals. */
+export const LLAMA_BLOCKING_FETCH_OPTIONS = {
+  headersTimeout: llamaCallTimeoutMs(LLAMA_REPLY_TOKEN_CEILING),
+  bodyTimeout: llamaCallTimeoutMs(LLAMA_REPLY_TOKEN_CEILING),
+} as const;
+
+/** Streaming Agent: wait for headers up to the first-chunk window, then
+ *  do not cap the body — a healthy stream can outlive 300s. Liveness is
+ *  the chat route's inter-chunk idle AbortSignal. */
+export const LLAMA_STREAM_FETCH_OPTIONS = {
+  headersTimeout: LLAMA_STREAM_FIRST_CHUNK_TIMEOUT_MS,
+  bodyTimeout: 0,
+} as const;
+
+export const llamaBlockingDispatcher = new Agent(LLAMA_BLOCKING_FETCH_OPTIONS);
+export const llamaStreamingDispatcher = new Agent(LLAMA_STREAM_FETCH_OPTIONS);
+
+/** Fetch init for llama-server. Kept off DOM/`undici-types` `RequestInit` so
+ *  the npm `undici` Agent (v7) does not collide with `@types/node`'s v6
+ *  dispatcher types. Tests stub `fetch` and assert `dispatcher`. */
+export interface LlamaFetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+  dispatcher?: Agent;
+}
+
+function defaultLlamaFetch(url: string, init?: LlamaFetchInit): Promise<Response> {
+  return undiciFetch(url, {
+    method: init?.method,
+    headers: init?.headers,
+    body: init?.body,
+    signal: init?.signal,
+    dispatcher: init?.dispatcher ?? llamaBlockingDispatcher,
+  }) as unknown as Promise<Response>;
+}
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -109,6 +172,16 @@ export interface ChatStreamChunk {
   choices: ChatStreamChunkChoice[];
 }
 
+/** Result of POST /slots/{id}?action=save|restore (llama-server b10456). */
+export interface SlotSaveRestoreResult {
+  id_slot: number;
+  filename: string;
+  n_saved?: number;
+  n_restored?: number;
+  n_written?: number;
+  n_read?: number;
+}
+
 export interface LlamaClient {
   baseUrl: string;
   chat: (req: ChatRequest, signal?: AbortSignal) => Promise<ChatResponse>;
@@ -124,6 +197,21 @@ export interface LlamaClient {
     signal?: AbortSignal,
   ) => AsyncIterable<ChatStreamChunk>;
   health: (signal?: AbortSignal) => Promise<{ ok: boolean; status: number }>;
+  /**
+   * Persist slot KV to `--slot-save-path` / `filename`. Optional so test stubs
+   * that only implement `chat`/`health` still typecheck; production
+   * `createLlamaClient` always provides both slot methods.
+   */
+  saveSlot?: (
+    idSlot: number,
+    filename: string,
+    signal?: AbortSignal,
+  ) => Promise<SlotSaveRestoreResult>;
+  restoreSlot?: (
+    idSlot: number,
+    filename: string,
+    signal?: AbortSignal,
+  ) => Promise<SlotSaveRestoreResult>;
 }
 
 export function defaultLlamaUrl(): string {
@@ -137,10 +225,14 @@ export function defaultLlamaUrl(): string {
 /**
  * Create a default HTTP-backed client. `fetcher` is parameterizable so tests
  * can stub the network without monkey-patching globalThis.fetch.
+ *
+ * Default fetch is undici's, not globalThis.fetch, so the Agent's
+ * headersTimeout/bodyTimeout actually apply. Node's built-in fetch uses a
+ * different undici copy and would ignore an npm-undici Agent.
  */
 export function createLlamaClient(
   baseUrl: string = defaultLlamaUrl(),
-  fetcher: typeof fetch = fetch,
+  fetcher: (url: string, init?: LlamaFetchInit) => Promise<Response> = defaultLlamaFetch,
 ): LlamaClient {
   return {
     baseUrl,
@@ -151,6 +243,7 @@ export function createLlamaClient(
         headers: { "content-type": "application/json" },
         body: JSON.stringify(req),
         signal,
+        dispatcher: llamaBlockingDispatcher,
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -165,6 +258,7 @@ export function createLlamaClient(
         headers: { "content-type": "application/json", accept: "text/event-stream" },
         body: JSON.stringify({ ...req, stream: true }),
         signal,
+        dispatcher: llamaStreamingDispatcher,
       });
       if (!res.ok || !res.body) {
         const text = res.body ? await res.text().catch(() => "") : "";
@@ -210,23 +304,58 @@ export function createLlamaClient(
     },
     async health(signal) {
       try {
-        // llama-server exposes /health (returning 503 while loading the model,
-        // even though "/" already serves the web UI with 200). Treat 503 as
-        // definitively NOT ready; only fall back to "/" when /health is absent.
-        const healthRes = await fetcher(`${baseUrl.replace(/\/+$/, "")}/health`, {
-          signal,
-          method: "GET",
-        });
+        // llama-server exposes GET /health: 200 once the GGUF is loaded,
+        // 503 `{ error: { message: "Loading model" } }` while it isn't.
+        // The HTTP UI at GET / is 200 the whole time, so treating any 200
+        // as ready (and falling through from a live 503) marks the launcher
+        // ready in ~0.3s and 503s warmup/restore. Only fall back to GET /
+        // when /health is missing (kobold.cpp).
+        const origin = baseUrl.replace(/\/+$/, "");
+        const healthRes = await fetcher(`${origin}/health`, { signal, method: "GET" });
         if (healthRes.ok) return { ok: true, status: healthRes.status };
-        if (healthRes.status === 503) return { ok: false, status: 503 };
-        const rootRes = await fetcher(baseUrl, { signal, method: "GET" });
-        if (rootRes.ok) return { ok: true, status: rootRes.status };
-        return { ok: false, status: rootRes.status };
+        if (healthRes.status === 404 || healthRes.status === 405) {
+          const rootRes = await fetcher(baseUrl, { signal, method: "GET" });
+          if (rootRes.ok) return { ok: true, status: rootRes.status };
+          return { ok: false, status: rootRes.status };
+        }
+        return { ok: false, status: healthRes.status };
       } catch {
         return { ok: false, status: 0 };
       }
     },
+    async saveSlot(idSlot, filename, signal) {
+      return slotAction(baseUrl, fetcher, idSlot, "save", filename, signal);
+    },
+    async restoreSlot(idSlot, filename, signal) {
+      return slotAction(baseUrl, fetcher, idSlot, "restore", filename, signal);
+    },
   };
+}
+
+/**
+ * llama-server b10456: POST /slots/{id_slot}?action=save|restore with
+ * `{ filename }` (basename only; the file lands under `--slot-save-path`).
+ */
+async function slotAction(
+  baseUrl: string,
+  fetcher: (url: string, init?: LlamaFetchInit) => Promise<Response>,
+  idSlot: number,
+  action: "save" | "restore",
+  filename: string,
+  signal?: AbortSignal,
+): Promise<SlotSaveRestoreResult> {
+  const url = `${baseUrl.replace(/\/+$/, "")}/slots/${idSlot}?action=${action}`;
+  const res = await fetcher(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ filename }),
+    signal,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`llama slot ${action} failed: ${res.status} ${text.slice(0, 200)}`);
+  }
+  return (await res.json()) as SlotSaveRestoreResult;
 }
 
 /**

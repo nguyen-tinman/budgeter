@@ -56,6 +56,7 @@ import {
   openDb,
   buildToolCtx,
   snapshotForUndo,
+  discardUndoSnapshot,
   appSettingsRepo,
   chatLogRepo,
   type ChatLogMessage,
@@ -63,6 +64,9 @@ import {
 import {
   createLlamaClient,
   toolsToOpenAi,
+  llamaCallTimeoutMs,
+  LLAMA_STREAM_IDLE_TIMEOUT_MS,
+  LLAMA_STREAM_FIRST_CHUNK_TIMEOUT_MS,
   type ChatMessage,
   type LlamaClient,
 } from "../services/llama_client.js";
@@ -79,6 +83,15 @@ import {
   applyAiParsedProposals,
   type AiProposalFreq,
 } from "../services/ai_statement_parser.js";
+
+/** Re-exported so existing tests can keep importing the timeout policy from
+ *  the chat route. The numbers live next to the fetch dispatcher they must
+ *  outrun (see llama_client.ts). */
+export {
+  llamaCallTimeoutMs,
+  LLAMA_CALL_BASE_TIMEOUT_MS,
+  LLAMA_MS_PER_REPLY_TOKEN,
+} from "../services/llama_client.js";
 
 /** Turn budget for one request's tool-calling loop. Generous by design: a
  *  multi-step task (read a guide, query data, then write) plus a few recovery
@@ -209,22 +222,12 @@ const SUMMARY_HARD_CHAR_CAP = Math.floor(PRIOR_SUMMARY_MAX_TOKENS * CHARS_PER_TO
  *
  *  Either way the AbortController plumbed into LlamaClient.chat/chatStream
  *  propagates to the fetch via signal — it rejects when the timer fires,
- *  which the caller surfaces as an llm_unreachable response. */
-export const LLAMA_CALL_BASE_TIMEOUT_MS = 60_000;
-/** Per-reply-token allowance for blocking calls (~33 tok/s floor). */
-export const LLAMA_MS_PER_REPLY_TOKEN = 30;
-/** Streaming: max gap between chunks before the server is presumed dead. */
-const LLAMA_STREAM_IDLE_TIMEOUT_MS = 60_000;
-/** Streaming: window for the FIRST chunk, which arrives only after the full
- *  prompt prefill. A near-full 128k-token prompt can take >60s to process on
- *  slower backends; 180s matches the launcher's startup health deadline. */
-const LLAMA_STREAM_FIRST_CHUNK_TIMEOUT_MS = 180_000;
-
-/** Wall-clock ceiling for a BLOCKING llama call expected to emit up to
- *  `maxTokens` reply tokens. Exported for tests. */
-export function llamaCallTimeoutMs(maxTokens: number): number {
-  return LLAMA_CALL_BASE_TIMEOUT_MS + maxTokens * LLAMA_MS_PER_REPLY_TOKEN;
-}
+ *  which the caller surfaces as an llm_unreachable response.
+ *
+ *  The fetch itself must also honor this policy: llama-server only writes
+ *  HTTP headers when a blocking completion finishes, so Node/undici's
+ *  default 300s headersTimeout would 502 the call first. That dispatcher
+ *  lives in llama_client.ts, sized from the same constants. */
 
 /** Wrap a llama call with a wall-clock timeout. The inner function receives
  *  an AbortSignal it must pass to client.chat / client.health. We use this
@@ -793,7 +796,21 @@ const CUSTOM_PAGE_INTENT = [
   "visualize",
   "visualise",
   "draw me",
+  "create a page",
+  "make a page",
+  "build a page",
 ];
+
+/** How many prior user turns to scan for authoring intent. A follow-up like
+ *  "make the bars green" has none of the keywords, but it is still the same
+ *  task; looking further back than a couple of turns starts tagging leftover
+ *  / budget questions after an earlier chart request. */
+const AUTHORING_HISTORY_USER_TURNS = 4;
+
+function textHasCustomPageIntent(text: string): boolean {
+  const lower = text.toLowerCase();
+  return CUSTOM_PAGE_INTENT.some((k) => lower.includes(k));
+}
 
 /**
  * Task-specific authoring help, assembled ONLY on turns that are about the
@@ -801,17 +818,25 @@ const CUSTOM_PAGE_INTENT = [
  * come straight out of the usable context window (see TOOLS_PREFILL_TOKENS),
  * and paying it on none of them costs a mandatory get_custom_page round-trip
  * before the model can write anything.
+ *
+ * Injected on the FIRST authoring turn (not only after a failed page): a
+ * 2B model that has to fetch the guide via get_custom_page{includeGuide:true}
+ * often never does, then writes an incomplete set_custom_page.
  */
 export function customPageAuthoringBlock(opts: {
   userText: string;
   status: CustomPageStatus | null;
+  /** Prior user turns, newest last. Follow-ups of the same authoring task
+   *  keep the guide even when the latest message has no intent keywords. */
+  recentUserTexts?: readonly string[];
 }): string | null {
   // A failing page is included even on an unrelated turn: the model is being
   // told about the breakage anyway, and telling it without also telling it how
   // to write a correct definition is what produced the retry loop.
   const failing =
     !!opts.status && opts.status.state !== "ok" && opts.status.state !== "blank";
-  const asked = CUSTOM_PAGE_INTENT.some((k) => opts.userText.toLowerCase().includes(k));
+  const recent = (opts.recentUserTexts ?? []).slice(-AUTHORING_HISTORY_USER_TURNS);
+  const asked = [opts.userText, ...recent].some(textHasCustomPageIntent);
   if (!failing && !asked) return null;
   return CUSTOM_PAGE_GUIDE;
 }
@@ -976,10 +1001,24 @@ export function buildSystemMessage(opts: {
 }
 
 /** The static rules, tagged. Kept identical on every turn — it is the head of
- *  the prompt-cache prefix, so any variation here re-prefills everything. */
+ *  the prompt-cache prefix, so any variation here re-prefills everything.
+ *  Boot-time slot KV warmup (`llama_prompt_cache.ts`) sends this exact string
+ *  plus `toolsToOpenAi(ALL_TOOLS)` so a restored cache matches a live turn. */
 export function wrappedSystemPrompt(): string {
   return `<SYSTEM_PROMPT>\n${SYSTEM_PROMPT}\n</SYSTEM_PROMPT>`;
 }
+
+/**
+ * Role for the situational tail (workspace / page status / authoring guide).
+ *
+ * Must not be `system`. Qwen 3.5's chat template merges `messages[0]` and
+ * `messages[1]` when both are system (first + newline + second) and, when
+ * `tools` is set, emits one system block: `# Tools` + the full catalog, then
+ * `merged_system`. A second leading system therefore extends the warmed
+ * `<|im_start|>system … <|im_end|>` instead of appending after it — the
+ * boot slot is then not a rewind point of a live `/api/chat` turn.
+ */
+export const CONTEXT_MESSAGE_ROLE = "user" as const;
 
 /**
  * The volatile half of the prompt: workspace numbers, the folded summary, what
@@ -995,6 +1034,10 @@ export function wrappedSystemPrompt(): string {
  * reprocessed per turn, versus 20 with this block moved to the tail (255ms →
  * 84ms). Placing it just before the newest user message keeps the whole
  * conversation inside the cached prefix.
+ *
+ * It is also a non-system message (see CONTEXT_MESSAGE_ROLE). A second
+ * `role: "system"` would be merged into the leading system block by Qwen 3.5
+ * and the boot-time slot KV would no longer be a prefix of a live turn.
  *
  * The "treat as data" boundary travels WITH the blocks it governs, so the
  * instruction still sits in the same message as the untrusted text.
@@ -1493,11 +1536,15 @@ interface PreparedTurn {
    *  rebuilds the context block and must not silently drop these. */
   customPageStatus: CustomPageStatus | null;
   customPageAuthoring: string | null;
-  /** Index of the situational-context system message inside `history`, or null
+  /** Index of the situational-context message inside `history`, or null
    *  when the turn had nothing situational to say. It sits immediately before
-   *  the newest user message; everything the loop appends goes after that, so
-   *  the index stays valid for the life of the request. */
+   *  the newest user message (role `CONTEXT_MESSAGE_ROLE`, not system);
+   *  everything the loop appends goes after that, so the index stays valid
+   *  for the life of the request. */
   contextIndex: number | null;
+  /** Snapshot taken at the start of this request, if any. Discarded at the
+   *  end of the turn unless a successful mutation actually landed. */
+  undoSnapshotId: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,8 +1604,9 @@ export function resetApprovedActionReplayGuard(): void {
 }
 
 /** Standard chat-completion request options shared by both paths so the
- *  sampler/template behavior is identical streaming vs not. */
-function chatRequestOptions(): Omit<Parameters<LlamaClient["chat"]>[0], "messages"> {
+ *  sampler/template behavior is identical streaming vs not. Exported so the
+ *  boot-time prefix warmup uses the same tool_choice / thinking kwargs. */
+export function chatRequestOptions(): Omit<Parameters<LlamaClient["chat"]>[0], "messages"> {
   return {
     tool_choice: "auto",
     // K2-Horizon-3.7B recommended preset (IFM README / generation_config.json).
@@ -1608,7 +1656,7 @@ function refreshWorkspaceSystemMessage(prepared: PreparedTurn): void {
   // rules and must never change (see buildContextMessage).
   if (prepared.contextIndex === null) return;
   const block = prepared.history[prepared.contextIndex];
-  if (!block || block.role !== "system") return;
+  if (!block || block.role !== CONTEXT_MESSAGE_ROLE) return;
   const workspaceSummary = buildWorkspaceSnapshotBlock(
     prepared.db,
     prepared.ctx,
@@ -1713,7 +1761,7 @@ export async function compactInFlight(
         if (prepared.contextIndex !== null) {
           prepared.contextIndex -= removed;
           const block = history[prepared.contextIndex];
-          if (block && block.role === "system") {
+          if (block && block.role === CONTEXT_MESSAGE_ROLE) {
             block.content = buildContextMessage({
               workspaceSummary: buildWorkspaceSnapshotBlock(prepared.db, prepared.ctx, prepared.workspaceId),
               priorSummary: prepared.priorSummary,
@@ -1874,31 +1922,28 @@ async function prepareTurn(
   const db = openDb();
   const ctx = buildToolCtx(db, "in_app_llm");
 
-  // Undo point for THIS user turn, taken before anything runs. Skipped when the
-  // request carries approvedActions: that is the user answering an approval card
-  // mid-turn, not starting a new one, and snapshotting there would both waste an
-  // undo slot and let undo land in the middle of a plan the user already OK'd.
-  if (!body.approvedActions || body.approvedActions.length === 0) {
-    try {
-      snapshotForUndo(typeof body.message === "string" ? body.message : "");
-    } catch (e) {
-      // An undo point is a convenience; failing to take one must never block
-      // the conversation. Recorded so a silently-empty stack is explicable.
-      logTurnEvent({ ev: "error", where: "undo_snapshot", message: (e as Error).message });
-    }
+  // Undo point taken before anything runs — including approval follow-ups,
+  // which is when the mutation actually lands. The turn discards this
+  // snapshot unless a successful mutation is recorded, so read-only
+  // questions (and rejected / unexecuted proposals) do not consume a slot
+  // or rewind later manual edits.
+  let undoSnapshotId: string | null = null;
+  try {
+    const snap = snapshotForUndo(typeof body.message === "string" ? body.message : "");
+    undoSnapshotId = snap?.id ?? null;
+  } catch (e) {
+    // An undo point is a convenience; failing to take one must never block
+    // the conversation. Recorded so a silently-empty stack is explicable.
+    logTurnEvent({ ev: "error", where: "undo_snapshot", message: (e as Error).message });
   }
 
   // Pre-bake a snapshot of the active workspace (same takeHome + frequency
-  // math the UI uses). Folded into ONE merged system message — see
-  // buildSystemMessage().
+  // math the UI uses). Lives on the situational tail — not the static
+  // system head — so it cannot extend the warmed Qwen system block.
   const workspaceSummary = buildWorkspaceSnapshotBlock(db, ctx, body.workspaceId);
   // The page's last word from the browser. Injected on EVERY turn, clean or
   // not, so "no errors on custom page" is a statement rather than an absence.
   const customPageStatus = readCustomPageStatus(appSettingsRepo(db));
-  const customPageAuthoring = customPageAuthoringBlock({
-    userText: body.message,
-    status: customPageStatus,
-  });
 
   const rawHistory = Array.isArray(body.history) ? body.history : [];
   const cappedHistory = rawHistory
@@ -1910,6 +1955,15 @@ async function prepareTurn(
         typeof h.text === "string",
     )
     .slice(-HISTORY_MAX_ENTRIES);
+  const recentUserTexts = cappedHistory
+    .filter((h) => h.role === "user")
+    .slice(-AUTHORING_HISTORY_USER_TURNS)
+    .map((h) => h.text);
+  const customPageAuthoring = customPageAuthoringBlock({
+    userText: body.message,
+    status: customPageStatus,
+    recentUserTexts,
+  });
 
   let priorSummary: string | null =
     typeof body.priorSummary === "string" && body.priorSummary.trim().length > 0
@@ -1958,6 +2012,13 @@ async function prepareTurn(
         console.error(
           `[chat] compaction failed estimated=${estimated}tok duration=${Date.now() - t0}ms err=${(e as Error).message}`,
         );
+        if (undoSnapshotId) {
+          try {
+            discardUndoSnapshot(undoSnapshotId);
+          } catch {
+            /* convenience path — never block the error response */
+          }
+        }
         return {
           error: {
             status: 502,
@@ -1986,7 +2047,8 @@ async function prepareTurn(
   // buildContextMessage for the measurement behind the split. The head is
   // always the tagged form so it is byte-identical on every turn; letting it
   // toggle between tagged and bare would re-prefill the whole prompt on the
-  // turn it flipped.
+  // turn it flipped. The tail is NOT a second system message: Qwen 3.5
+  // merges two leading systems into one block (see CONTEXT_MESSAGE_ROLE).
   const contextBlock = buildContextMessage({
     workspaceSummary,
     priorSummary,
@@ -1996,7 +2058,7 @@ async function prepareTurn(
   const history: ChatMessage[] = [
     { role: "system", content: wrappedSystemPrompt() },
     ...historyMessages,
-    ...(contextBlock ? [{ role: "system" as const, content: contextBlock }] : []),
+    ...(contextBlock ? [{ role: CONTEXT_MESSAGE_ROLE, content: contextBlock }] : []),
     { role: "user", content: body.message },
   ];
   // Where the context block landed, so a post-mutation refresh can rewrite it
@@ -2015,6 +2077,7 @@ async function prepareTurn(
       priorSummary,
       customPageStatus,
       customPageAuthoring,
+      undoSnapshotId,
     },
   };
 }
@@ -2121,6 +2184,33 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
         });
         logTurnEvent({ ev: "error", where: "repeat_loop", name: toolName, message: "warn" });
       }
+    }
+  }
+
+  /** True when this request actually changed budget (or custom-page) data.
+   *  Approved-action replays and failed calls do not count; read-only tools
+   *  never do. Auto-apply writes (set_custom_page) run in this same request. */
+  function turnRecordedMutation(
+    approvedExecuted: boolean,
+    records: Array<{ name: string; error?: string }>,
+  ): boolean {
+    if (approvedExecuted) return true;
+    return records.some((r) => !r.error && AUTO_APPLY_TOOLS.has(r.name));
+  }
+
+  /** Keep the pre-turn snapshot only when a mutation landed; otherwise drop
+   *  it so read-only questions do not fill the undo stack. */
+  function finalizeChatUndoSnapshot(
+    snapshotId: string | null,
+    approvedExecuted: boolean,
+    records: Array<{ name: string; error?: string }>,
+  ): void {
+    if (!snapshotId) return;
+    if (turnRecordedMutation(approvedExecuted, records)) return;
+    try {
+      discardUndoSnapshot(snapshotId);
+    } catch (e) {
+      logTurnEvent({ ev: "error", where: "undo_discard", message: (e as Error).message });
     }
   }
 
@@ -2284,7 +2374,7 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
     if ("error" in prep) {
       return c.json(prep.error.body, prep.error.status);
     }
-    const { ctx, history, compactionResult, workspaceId } = prep.prepared;
+    const { ctx, history, compactionResult, workspaceId, undoSnapshotId } = prep.prepared;
 
     const toolCallRecords: Array<{
       name: string;
@@ -2341,6 +2431,11 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
           );
         });
         if (!retried.ok) {
+          finalizeChatUndoSnapshot(
+            undoSnapshotId,
+            approvedRun.executed,
+            toolCallRecords,
+          );
           return c.json(
             {
               ok: false,
@@ -2358,6 +2453,11 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
 
       const choice = res.choices[0];
       if (!choice) {
+        finalizeChatUndoSnapshot(
+          undoSnapshotId,
+          approvedRun.executed,
+          toolCallRecords,
+        );
         return c.json({ ok: false, error: "no_choice", message: "LLM returned no choices" }, 502);
       }
       const msg = choice.message;
@@ -2448,6 +2548,11 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
     }
 
     const affectedResources = affectedResourcesOf(toolCallRecords);
+    finalizeChatUndoSnapshot(
+      undoSnapshotId,
+      approvedRun.executed,
+      toolCallRecords,
+    );
 
     return c.json({
       ok: true,
@@ -2536,7 +2641,7 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
           controller.close();
           return;
         }
-        const { ctx, history, compactionResult, workspaceId } = prep.prepared;
+        const { ctx, history, compactionResult, workspaceId, undoSnapshotId } = prep.prepared;
 
         const toolCallRecords: Array<{
           name: string;
@@ -2862,6 +2967,11 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
           // — so close quietly without an `error` event (which would otherwise
           // pop an error toast). Real LLM/network failures still surface.
           if (reqSignal.aborted || (e as Error)?.name === "AbortError") {
+            finalizeChatUndoSnapshot(
+              undoSnapshotId,
+              approvedRun.executed,
+              toolCallRecords,
+            );
             try {
               controller.close();
             } catch {
@@ -2870,6 +2980,11 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
             return;
           }
           logTurnEvent({ ev: "error", where: "stream", message: (e as Error).message });
+          finalizeChatUndoSnapshot(
+            undoSnapshotId,
+            approvedRun.executed,
+            toolCallRecords,
+          );
           send("error", {
             ok: false,
             error: "llm_unreachable",
@@ -2888,6 +3003,11 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
         // Client disconnected (Stop) before we reached a final answer — don't
         // try to write `done` to a dead connection.
         if (reqSignal.aborted) {
+          finalizeChatUndoSnapshot(
+            undoSnapshotId,
+            approvedRun.executed,
+            toolCallRecords,
+          );
           try {
             controller.close();
           } catch {
@@ -2897,6 +3017,11 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
         }
 
         const affectedResources = affectedResourcesOf(toolCallRecords);
+        finalizeChatUndoSnapshot(
+          undoSnapshotId,
+          approvedRun.executed,
+          toolCallRecords,
+        );
         logTurnEvent({
           ev: "finish",
           turns: history.filter((m) => m.role === "assistant").length,
