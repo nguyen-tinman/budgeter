@@ -27,6 +27,7 @@
     shellState,
     type ResourceName,
   } from "$lib/appShellState.svelte.js";
+  import { assistantMode } from "$lib/assistantSetup.svelte.js";
   import { CATEGORIES } from "$lib/helpers.js";
   import { CUSTOM_HARNESS_THEME_VARS } from "$lib/customHarness.js";
 
@@ -381,6 +382,13 @@
           data-testid="custom-open-chat"
           onclick={openAssistant}
         >Open the assistant →</button>
+        {#if assistantMode() === "not_set_up"}
+          <a
+            href="/setup"
+            class="bk-btn bk-btn-sm"
+            data-testid="custom-setup-ai"
+          >Set up local AI →</a>
+        {/if}
         <!-- Blanking the page keeps the version it replaced, and revert restores
              it — so the blank state has to offer the way back. Without this the
              Reset button's own tooltip ("the current version stays available")
@@ -411,7 +419,7 @@
             Assistant updated this page · just now
           </span>
         {:else}
-          <span class="bk-text-3" style="font-size: 11.5px" data-testid="custom-updated-at">
+          <span class="bk-text-3" style="font-size: calc(11.5px * var(--font-scale, 1))" data-testid="custom-updated-at">
             Updated {formatUpdatedAt(pageState?.updatedAt ?? null)}
           </span>
         {/if}
@@ -444,7 +452,7 @@
       <div class="bk-error-banner" role="alert" data-testid="custom-query-error">
         <strong>{queryErrors.length === 1 ? "A query" : `${queryErrors.length} queries`} failed.</strong>
         The page still rendered with whatever came back.
-        <div style="margin-top: 6px; font-size: 12px">
+        <div style="margin-top: 6px; font-size: calc(12px * var(--font-scale, 1))">
           {#each queryErrors as qe, i (i)}
             <div>{qe}</div>
           {/each}
@@ -456,7 +464,7 @@
       <div class="bk-error-banner" role="alert" data-testid="custom-render-error">
         <strong>The page code failed.</strong>
         {renderError}
-        <div class="bk-text-3" style="margin-top: 6px; font-size: 12px">
+        <div class="bk-text-3" style="margin-top: 6px; font-size: calc(12px * var(--font-scale, 1))">
           Paste that message to the assistant and it can fix the page.
         </div>
       </div>
@@ -517,7 +525,7 @@
   }
   .custom-empty-title {
     font-family: var(--font-display);
-    font-size: 19px;
+    font-size: calc(19px * var(--font-scale, 1));
     color: var(--text);
     margin-bottom: 10px;
   }
@@ -551,14 +559,14 @@
   }
   .custom-doc-title {
     font-family: var(--font-display);
-    font-size: 22px;
+    font-size: calc(22px * var(--font-scale, 1));
     font-weight: 600;
     letter-spacing: -0.015em;
     margin: 0;
   }
   .custom-doc-note {
     color: var(--text-2);
-    font-size: 13px;
+    font-size: calc(13px * var(--font-scale, 1));
     margin: 4px 0 0;
   }
   .custom-doc-actions {
@@ -568,7 +576,7 @@
     flex-wrap: wrap;
   }
   .custom-updated-badge {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--font-scale, 1));
     color: var(--accent);
     border: 1px solid color-mix(in oklab, var(--accent) 40%, var(--border));
     background: var(--accent-soft);

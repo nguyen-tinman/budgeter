@@ -100,6 +100,8 @@ describe("taxRepo.setSettingsForWorkspace", () => {
       ficaSsRate: 0.062,
       ficaMedicareRate: 0.0145,
       retirementEffectiveTaxRate: 0.12,
+      stateTaxMode: "ca",
+      flatStateTaxRate: 0,
     });
 
     const r = ctx.tax.setSettingsForWorkspace({ workspaceId: 1, ficaSsRate: 0.07 });
@@ -169,6 +171,8 @@ describe("taxRepo.setSettingsForWorkspace", () => {
       ficaSsRate: 0.05,
       ficaMedicareRate: 0.02,
       retirementEffectiveTaxRate: 0.15,
+      stateTaxMode: "flat",
+      flatStateTaxRate: 0.05,
     });
     const row = ctx.tax.settingsForWorkspace(ws.id);
     expect(row).toEqual({
@@ -179,6 +183,8 @@ describe("taxRepo.setSettingsForWorkspace", () => {
       ficaSsRate: 0.05,
       ficaMedicareRate: 0.02,
       retirementEffectiveTaxRate: 0.15,
+      stateTaxMode: "flat",
+      flatStateTaxRate: 0.05,
     });
   });
 });
@@ -241,6 +247,8 @@ describe("workspaceRepo.create seeds tax_settings", () => {
       ficaSsRate: 0.062,
       ficaMedicareRate: 0.0145,
       retirementEffectiveTaxRate: 0.12,
+      stateTaxMode: "ca",
+      flatStateTaxRate: 0,
     });
   });
 });

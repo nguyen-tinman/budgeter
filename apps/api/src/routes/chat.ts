@@ -66,7 +66,7 @@ import {
   type ChatMessage,
   type LlamaClient,
 } from "../services/llama_client.js";
-import { currentLlamaUrl } from "./llama.js";
+import { currentLlamaUrl, currentLlamaLimits } from "./llama.js";
 import { readCustomPageStatus, type CustomPageStatus } from "./custom_page_status.js";
 import { stripThinkBlocks, createThinkStreamFilter } from "../services/think_filter.js";
 import { logTurnEvent } from "../services/turn_log.js";
@@ -74,6 +74,11 @@ import {
   recommendWorkspaceExpenses,
   applyExpenseCategories,
 } from "../services/expense_classifier.js";
+import {
+  parseStatementWithAi,
+  applyAiParsedProposals,
+  type AiProposalFreq,
+} from "../services/ai_statement_parser.js";
 
 /** Turn budget for one request's tool-calling loop. Generous by design: a
  *  multi-step task (read a guide, query data, then write) plus a few recovery
@@ -102,12 +107,12 @@ const HISTORY_MAX_ENTRIES = 40;
  *  server runs with --no-context-shift, so any prompt that exceeds this is
  *  rejected outright — no silent truncation — and surfaces to the user as an
  *  immediate `llm_unreachable`. We must stay strictly under it. */
-const CONTEXT_BUDGET_TOKENS = 131_072;
+const CONTEXT_BUDGET_TOKENS = 98_304;
 /** Reserved for the model's reply. Mirrors the request's max_tokens (and
  *  defaultProfile().maxTokens / `-n`). Under --no-context-shift the server
  *  requires prompt + n_predict <= n_ctx, so this is part of the prompt
  *  ceiling, NOT spare headroom — it must be subtracted from the budget. */
-const REPLY_RESERVATION_TOKENS = 16_384;
+const REPLY_RESERVATION_TOKENS = 32_768;
 /** The ENTIRE tool registry (name + description + input schema for every tool)
  *  is serialized into the prompt by Qwen's chat template on EVERY turn. The
  *  message-only estimator (estimateMessagesTokens) never sees it, which is the
@@ -136,6 +141,18 @@ const SAFETY_MARGIN_TOKENS = 4096;
  *  to compact — BEFORE the server's --no-context-shift wall rejects the turn. */
 export const COMPACTION_THRESHOLD_TOKENS =
   CONTEXT_BUDGET_TOKENS - REPLY_RESERVATION_TOKENS - TOOLS_PREFILL_TOKENS - SAFETY_MARGIN_TOKENS;
+
+/** Dynamic compaction ceiling matching the active llama-server context window
+ *  (drops cleanly when GPU OOM falls back from 96k → 64k → 32k). */
+function activeCompactionThreshold(): number {
+  const { ctxSize, maxTokens } = currentLlamaLimits();
+  return Math.max(4096, ctxSize - maxTokens - TOOLS_PREFILL_TOKENS - SAFETY_MARGIN_TOKENS);
+}
+
+/** Dynamic reply cap matching the active llama-server profile. */
+function activeMaxTokens(): number {
+  return currentLlamaLimits().maxTokens;
+}
 /** When compacting, keep this many of the most recent user+assistant pairs
  *  verbatim so the model has crisp recent context. 4 pairs = 8 messages —
  *  matches Claude Code's "keep last few turns" pattern. */
@@ -642,7 +659,7 @@ Rules:
 - Don't invent numbers — use compute_take_home for take-home, list_expenses for totals.
 - Preview calls (catalogue_expenses commit:false, import_tax_table/set_tax_table dryRun:true) write nothing, but the approval gate still asks the user to approve each one — tell the user up front that the preview itself needs one approval click, then the actual write needs a second.
 - Tax table import flow: to add or update a year's brackets, call list_tax_tables to see what is already present, then fetch_tax_source_by_year with the source ('irs' for federal, 'ca_ftb' for California) and the year — it predicts the official URL and returns the relevant page text (if it reports the wrong year or a fetch error, retry with urlOverride pointing at the correct allowlisted www.irs.gov / www.ftb.ca.gov page). Parse the official numbers into the import_tax_table format, present the parsed preview table to the user by calling import_tax_table with dryRun:true, and only call import_tax_table without dryRun after they confirm. Always include sourceUrl. Amounts are dollars; rates are fractions (0.37, never 37); OMIT upTo on the top bracket.
-- Statement import flow: call list_statements to see available files, then catalogue_expenses with commit:false to preview candidates, then summarize the preview to the user. When the user expresses a preference like "accept just the recurring ones" or "reject the SHELL row", call catalogue_expenses again with commit:true + workspaceId + acceptedKeys (each key is \`\${label}|\${sourceAccount}|\${amountDollars}|\${frequency}\` from the preview row). Omit acceptedKeys to accept everything.
+- Statement import flow: call list_statements to see available files, then catalogue_expenses with commit:false to preview candidates, then summarize the preview to the user. When the user expresses a preference like "accept just the recurring ones" or "reject the SHELL row", call catalogue_expenses again with commit:true + workspaceId + acceptedKeys (each key is \`\${label}|\${sourceAccount}|\${amountDollars}|\${frequency}\` from the preview row). Omit acceptedKeys to accept everything. If catalogue_expenses returns \`aiParseSuggestions\` (unrecognized template, best-effort fallback, or 0 rows extracted), tell the user they can run \`/parse <relativePath>\` in this chat to trigger the dedicated local AI statement parser.
 
 Picking the right tool — these pairs look alike and are not:
 - get_retirement_settings = the INPUTS (age, growth rate, Roth split). compute_retirement = the PROJECTION (year-by-year balances). To draw or discuss a retirement chart you need compute_retirement; the settings alone contain no series.
@@ -1369,7 +1386,8 @@ async function shrinkSummaryIfOver(
           ],
           temperature: 0.3,
           max_tokens: recompressMaxTokens,
-          chat_template_kwargs: { enable_thinking: false },
+          reasoning_budget: 0,
+          chat_template_kwargs: { reasoning_effort: "low" },
         },
         signal,
       ),
@@ -1418,7 +1436,8 @@ async function runCompaction(
         // No tools — pure summarization.
         temperature: 0.3,
         max_tokens: SUMMARIZATION_MAX_TOKENS,
-        chat_template_kwargs: { enable_thinking: false },
+        reasoning_budget: 0,
+        chat_template_kwargs: { reasoning_effort: "low" },
       },
       signal,
     ),
@@ -1542,18 +1561,16 @@ export function resetApprovedActionReplayGuard(): void {
 function chatRequestOptions(): Omit<Parameters<LlamaClient["chat"]>[0], "messages"> {
   return {
     tool_choice: "auto",
-    // Qwen3.5 "precise coding / agentic" preset (per unsloth docs).
-    temperature: 0.6,
-    // 16k reply cap — mirrors REPLY_RESERVATION_TOKENS and the launcher's `-n`.
-    max_tokens: 16384,
-    // Thinking ENABLED for the user-facing turn (all models) — it improves
-    // reasoning/tool-call quality. The chain-of-thought is HIDDEN from the
-    // user, not disabled: with thinking on, Qwen emits reasoning either in a
-    // separate `reasoning_content` field (which we never forward) or inline as
-    // <think>…</think> in `content` (which stripThinkBlocks / the streaming
-    // filter remove). Either way only the final answer reaches the user, and
-    // prior-turn reasoning is dropped before it re-enters the context.
-    chat_template_kwargs: { enable_thinking: true },
+    // K2-Horizon-3.7B recommended preset (IFM README / generation_config.json).
+    temperature: 1.0,
+    top_p: 0.95,
+    // 32k reply cap — mirrors REPLY_RESERVATION_TOKENS and the launcher's `-n`
+    // (IFM recommends >= 32,768 output tokens so reasoning is never truncated).
+    max_tokens: activeMaxTokens(),
+    // High reasoning effort for user-facing turns (recommended by IFM; also
+    // keeps tool calls out of reasoning_content). Chain-of-thought is hidden
+    // from the user via separated `reasoning_content` or think_filter.
+    chat_template_kwargs: { reasoning_effort: "high" },
   };
 }
 
@@ -1769,7 +1786,7 @@ async function keepInsideWindow(
   turn: number,
 ): Promise<void> {
   for (let pass = 0; pass < MAX_IN_FLIGHT_COMPACTIONS; pass++) {
-    if (estimateMessagesTokens(prepared.history) <= COMPACTION_THRESHOLD_TOKENS) return;
+    if (estimateMessagesTokens(prepared.history) <= activeCompactionThreshold()) return;
     if (!(await compactInFlight(prepared, client))) {
       logTurnEvent({
         ev: "error",
@@ -1914,26 +1931,27 @@ async function prepareTurn(
       { role: "user", content: body.message },
     ];
     const estimated = estimateMessagesTokens(probeMessages);
-    if (estimated > COMPACTION_THRESHOLD_TOKENS && cappedHistory.length <= KEEP_RECENT_TURNS * 2) {
+    const threshold = activeCompactionThreshold();
+    if (estimated > threshold && cappedHistory.length <= KEEP_RECENT_TURNS * 2) {
       return {
         error: {
           status: 413,
           body: {
             ok: false,
             error: "payload_too_large",
-            message: `Estimated ${estimated} tokens (limit ${COMPACTION_THRESHOLD_TOKENS}) and history is too short to compact. Use /clear or shorten the message.`,
+            message: `Estimated ${estimated} tokens (limit ${threshold}) and history is too short to compact. Use /clear or shorten the message.`,
             estimatedTokens: estimated,
-            thresholdTokens: COMPACTION_THRESHOLD_TOKENS,
+            thresholdTokens: threshold,
           },
         },
       };
     }
-    if (estimated > COMPACTION_THRESHOLD_TOKENS && cappedHistory.length > KEEP_RECENT_TURNS * 2) {
+    if (estimated > threshold && cappedHistory.length > KEEP_RECENT_TURNS * 2) {
       const t0 = Date.now();
       try {
         compactionResult = await runCompaction(client, cappedHistory, priorSummary);
         console.error(
-          `[chat] compaction estimated=${estimated}tok threshold=${COMPACTION_THRESHOLD_TOKENS}tok dropped=${compactionResult.droppedCount} kept=${compactionResult.keptRecentCount} duration=${Date.now() - t0}ms`,
+          `[chat] compaction estimated=${estimated}tok threshold=${threshold}tok dropped=${compactionResult.droppedCount} kept=${compactionResult.keptRecentCount} duration=${Date.now() - t0}ms`,
         );
         priorSummary = compactionResult.summary;
       } catch (e) {
@@ -3086,6 +3104,158 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
       ok: true,
       updated,
       affectedResources: updated > 0 ? ["expenses"] : [],
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // POST /api/chat/parse — SSE, the `/parse <file>` AI statement parser.
+  //
+  // Reads an uploaded/local statement file inside `statements/` whose layout
+  // wasn't matched by built-in templates, chunks the extracted text, and
+  // prompts the local LLM to extract structured transactions for review.
+  // Writes NOTHING to the database — the user reviews checkboxes in chat and
+  // commits selected rows via POST /api/chat/parse/apply.
+  // -------------------------------------------------------------------------
+  router.post("/parse", async (c) => {
+    const client = getClient();
+    let body: { workspaceId?: number; statementPath?: string } = {};
+    try {
+      body = await c.req.json();
+    } catch {
+      /* validation below handles missing fields */
+    }
+    const reqSignal = c.req.raw.signal;
+    const encoder = new TextEncoder();
+
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (event: string, data: unknown) => {
+          if (reqSignal.aborted) return;
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+            );
+          } catch {
+            /* client disconnected */
+          }
+        };
+
+        const workspaceId = body.workspaceId;
+        const statementPath = typeof body.statementPath === "string" ? body.statementPath.trim() : "";
+        if (typeof workspaceId !== "number" || !Number.isFinite(workspaceId)) {
+          send("error", { ok: false, error: "validation", message: "'workspaceId' required" });
+          try { controller.close(); } catch { /* gone */ }
+          return;
+        }
+        if (!statementPath) {
+          send("error", {
+            ok: false,
+            error: "validation",
+            message: "Provide a statement filename, e.g. /parse my-statement.pdf",
+          });
+          try { controller.close(); } catch { /* gone */ }
+          return;
+        }
+
+        const db = openDb();
+        const ctx = buildToolCtx(db, "in_app_llm");
+
+        try {
+          const result = await parseStatementWithAi(client, ctx, statementPath, {
+            signal: reqSignal,
+            onProgress: (text) => send("delta", { text }),
+          });
+          send("delta", {
+            text:
+              `\nDone — found ${result.totalTxns} transaction${result.totalTxns === 1 ? "" : "s"} ` +
+              `(${result.proposals.length} expense${result.proposals.length === 1 ? "" : "s"} ready to review).`,
+          });
+          send("done", {
+            ok: true,
+            fileName: result.fileName,
+            relativePath: result.relativePath,
+            totalTxns: result.totalTxns,
+            chunksProcessed: result.chunksProcessed,
+            totalChunks: result.totalChunks,
+            proposals: result.proposals,
+            workspaceId,
+          });
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          const isNotFound = /not found in statements\//i.test(msg) || /No readable text found/i.test(msg);
+          send("error", {
+            ok: false,
+            error: isNotFound ? "validation" : "llm_unreachable",
+            message: msg,
+          });
+        } finally {
+          try { controller.close(); } catch { /* gone */ }
+        }
+      },
+    });
+
+    c.header("content-type", "text/event-stream");
+    c.header("cache-control", "no-cache");
+    c.header("connection", "keep-alive");
+    return c.body(stream);
+  });
+
+  // -------------------------------------------------------------------------
+  // POST /api/chat/parse/apply — commit user-approved AI-parsed expenses.
+  // -------------------------------------------------------------------------
+  router.post("/parse/apply", async (c) => {
+    let body: {
+      workspaceId?: unknown;
+      relativePath?: unknown;
+      proposals?: unknown;
+    } = {};
+    try {
+      body = await c.req.json();
+    } catch {
+      /* validation below */
+    }
+    if (typeof body.workspaceId !== "number" || !Number.isFinite(body.workspaceId)) {
+      return c.json({ ok: false, error: "validation", message: "'workspaceId' required" }, 400);
+    }
+    if (!Array.isArray(body.proposals)) {
+      return c.json({ ok: false, error: "validation", message: "'proposals' must be an array" }, 400);
+    }
+    const validProposals = body.proposals.filter(
+      (p): p is {
+        label: string;
+        amountDollars: number;
+        frequency: AiProposalFreq;
+        categoryId: number | null;
+        spendDate: string | null;
+      } =>
+        typeof p === "object" &&
+        p !== null &&
+        typeof (p as { label?: unknown }).label === "string" &&
+        typeof (p as { amountDollars?: unknown }).amountDollars === "number" &&
+        Number.isFinite((p as { amountDollars: number }).amountDollars) &&
+        (p as { amountDollars: number }).amountDollars > 0,
+    ).map((p) => ({
+      label: p.label,
+      amountDollars: p.amountDollars,
+      frequency: (typeof p.frequency === "string" ? p.frequency : "one_time") as AiProposalFreq,
+      categoryId: typeof p.categoryId === "number" ? p.categoryId : null,
+      spendDate: typeof p.spendDate === "string" ? p.spendDate : null,
+    }));
+
+    const db = openDb();
+    const ctx = buildToolCtx(db, "in_app_llm");
+    const relPath = typeof body.relativePath === "string" ? body.relativePath : undefined;
+    if (validProposals.length > 0) {
+      snapshotForUndo(`/parse ${relPath ?? "statement"}`);
+    }
+    const { added, skippedDuplicates } = applyAiParsedProposals(ctx, body.workspaceId, validProposals, {
+      relativePath: relPath,
+    });
+    return c.json({
+      ok: true,
+      added,
+      skippedDuplicates,
+      affectedResources: added > 0 ? ["expenses", "statements"] : [],
     });
   });
 

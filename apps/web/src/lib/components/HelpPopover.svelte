@@ -22,7 +22,7 @@
         </button>
       </div>
       <div class="bk-modal-body">
-        <p class="bk-text" style="font-size: 14px; line-height: 1.55">{def.body}</p>
+        <p class="bk-text" style="font-size: calc(14px * var(--font-scale, 1)); line-height: 1.55">{def.body}</p>
         {#if def.immediate}
           <div class="hp-block" data-testid="help-immediate">
             <div class="hp-label">How it's computed</div>
@@ -52,7 +52,7 @@
   .hp-label {
     font-family: var(--font-display);
     font-style: italic;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--font-scale, 1));
     letter-spacing: 0.14em;
     text-transform: uppercase;
     color: var(--text-3);
@@ -60,7 +60,7 @@
   }
   .hp-formula {
     font-family: var(--font-num);
-    font-size: 13px;
+    font-size: calc(13px * var(--font-scale, 1));
     color: var(--text);
     background: var(--surface-2);
     border: 1px solid var(--border);
@@ -72,7 +72,7 @@
   .hp-source {
     font-family: var(--font-display);
     font-style: italic;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--font-scale, 1));
     color: var(--text-2);
     line-height: 1.45;
   }

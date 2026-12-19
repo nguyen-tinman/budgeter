@@ -1,9 +1,25 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import StatusDot from "./StatusDot.svelte";
-  import { api, type ChatPendingAction, type ChatSendResponse, type ChatClassifyResponse, type ClassifyRecommendation } from "$lib/api.js";
+  import {
+    api,
+    type AiParsedProposal,
+    type ChatPendingAction,
+    type ChatParseResponse,
+    type ChatSendResponse,
+    type ChatClassifyResponse,
+    type ClassifyRecommendation,
+  } from "$lib/api.js";
   import { refreshWorkspaces, workspaceState } from "$lib/workspace.svelte.js";
-  import { invalidateResources, type ResourceName } from "$lib/appShellState.svelte.js";
+  import {
+    confirmAiDownload,
+    consumeQueuedChatPrompt,
+    invalidateResources,
+    shellState,
+    triggerBackupReminderIfEligible,
+    type ResourceName,
+  } from "$lib/appShellState.svelte.js";
+  import { formatDollars, FREQUENCY_LABELS, type Frequency } from "$lib/helpers.js";
   import {
     assistantMode,
     assistantSetupState,
@@ -50,6 +66,15 @@
     recommendationsResolved?: "applied" | "dismissed" | null;
     /** Rows actually written when applied (for the resolved status line). */
     recommendationsApplied?: number;
+    /** /parse review list: AI-extracted statement expenses for user approval. */
+    parseProposals?: Array<AiParsedProposal & { accepted: boolean }>;
+    parseFileName?: string;
+    parseRelativePath?: string;
+    parseResolved?: "applied" | "dismissed" | null;
+    parseAppliedCount?: number;
+    parseSkippedDups?: number;
+    /** Clickable /parse <file> shortcut chips when /parse is called with no filename. */
+    parsePickFiles?: Array<{ fileName: string; relativePath: string }>;
     /** Attaches a one-click recovery button to a mapped assistant-unavailable
      *  message: run the model download, or start the local server. */
     setupCta?: "setup" | "start";
@@ -64,6 +89,7 @@
   const { onclose }: Props = $props();
 
   const ws = workspaceState();
+  const shell = shellState();
 
   const SLASH_COMMANDS = [
     { name: "/clear",        desc: "Start a new chat (forgets history)" },
@@ -71,6 +97,7 @@
     { name: "/scenario new", desc: "Create a what-if scenario from active workspace" },
     { name: "/expenses",     desc: "List all expenses in the active workspace" },
     { name: "/classify",     desc: "Categorize every expense with the AI, one at a time" },
+    { name: "/parse",        desc: "Parse an unsupported statement file with the local AI (/parse <file>)" },
     { name: "/add expense",  desc: "Add a recurring expense" },
     { name: "/incomes",      desc: "List all incomes" },
     { name: "/take-home",    desc: "Compute take-home for the active workspace" },
@@ -781,6 +808,17 @@
       await runClassify();
       return;
     }
+    // Intercept /parse (and explicit natural-language AI parse triggers) — runs
+    // the dedicated local AI statement parser (POST /api/chat/parse) with a
+    // checkbox review card before importing anything.
+    const parseTarget = extractAiParseTarget(msg);
+    if (parseTarget !== null) {
+      input = "";
+      log = [...log, { role: "user", text: msg }];
+      void scrollToBottom();
+      await runAiParse(parseTarget);
+      return;
+    }
     input = "";
     // Snapshot history BEFORE appending the new user line.
     const history = historySnapshot();
@@ -873,6 +911,229 @@
     log[msgIdx]!.recommendationsResolved = "dismissed";
   }
 
+  /** Detect the explicit AI-parser trigger prompts:
+   *    - `/parse` or `/parse <filename-or-path>`
+   *    - `ai parse <filename-or-path>`
+   *    - `use the ai parser on <filename-or-path>` / `parse statement <filename-or-path>`
+   *  Returns `""` when triggered with no filename, the target string when one is
+   *  given, or `null` for ordinary chat messages. */
+  function extractAiParseTarget(msg: string): string | null {
+    const slash = /^\/parse(?:\s+(.+))?$/i.exec(msg);
+    if (slash) return (slash[1] ?? "").trim();
+    const nl = /^(?:use\s+(?:the\s+)?)?(?:local\s+)?ai[\s-]+pars(?:e|er)(?:\s+(?:on|for|file|statement))?\s+(.+)$/i.exec(msg);
+    if (nl?.[1]) return nl[1].trim();
+    const stmt = /^parse\s+statement\s+(.+)$/i.exec(msg);
+    if (stmt?.[1]) return stmt[1].trim();
+    return null;
+  }
+
+  /** Driver for `/parse <file>`. Streams POST /api/chat/parse progress into one
+   *  assistant bubble, then attaches a checkbox review list. Nothing is written
+   *  until the user clicks Import selected. */
+  async function runAiParse(targetArg: string): Promise<void> {
+    const workspaceId = ws.activeId;
+    if (workspaceId == null) {
+      log = [...log, { role: "system", text: "Select a workspace before running /parse." }];
+      void scrollToBottom();
+      return;
+    }
+
+    let statementPath = targetArg.trim();
+    if (!statementPath) {
+      // No filename passed — list available statement files so the user can
+      // pick one in a single click (or auto-run if there's only one file).
+      try {
+        const res = await api.listStatementsRich();
+        const available = res.files.filter((f) => !f.ignored);
+        if (available.length === 0) {
+          log = [
+            ...log,
+            {
+              role: "assistant",
+              text: "No statement files found yet. Upload a PDF, Excel, or CSV on the Import tab first, then run /parse <filename>.",
+            },
+          ];
+          void scrollToBottom();
+          return;
+        }
+        if (available.length === 1) {
+          statementPath = available[0]!.relativePath;
+        } else {
+          log = [
+            ...log,
+            {
+              role: "assistant",
+              text: "Pick a statement file to parse with the local AI (or type /parse <filename>):",
+              parsePickFiles: available.slice(0, 10).map((f) => ({
+                fileName: f.fileName,
+                relativePath: f.relativePath,
+              })),
+            },
+          ];
+          void scrollToBottom();
+          return;
+        }
+      } catch (e) {
+        log = [...log, { role: "system", text: `Could not list statements: ${(e as Error).message}` }];
+        void scrollToBottom();
+        return;
+      }
+    }
+
+    busy = true;
+    const controller = new AbortController();
+    activeController = controller;
+    let streamIdx = -1;
+    let streamedText = "";
+    const ensureStreamBubble = () => {
+      if (streamIdx === -1) {
+        log = [...log, { role: "assistant", text: "" }];
+        streamIdx = log.length - 1;
+      }
+      streaming = true;
+    };
+    try {
+      let done: ChatParseResponse | null = null;
+      let errored: ChatParseResponse | null = null;
+      try {
+        await api.chat.parseStream(
+          { workspaceId, statementPath },
+          {
+            onDelta: (text) => {
+              ensureStreamBubble();
+              streamedText += text;
+              log[streamIdx]!.text = streamedText;
+              void scrollToBottom();
+            },
+            onDone: (f) => { done = f; },
+            onError: (e) => { errored = e; },
+          },
+          controller.signal,
+        );
+      } catch (e) {
+        if (isAbortError(e) || controller.signal.aborted) {
+          if (streamIdx !== -1) log[streamIdx]!.stopped = true;
+          else log = [...log, { role: "assistant", text: "", stopped: true }];
+          return;
+        }
+        log = [...log, { role: "system", text: `network: ${(e as Error).message}` }];
+        return;
+      }
+
+      const errResult = errored as ChatParseResponse | null;
+      if (errResult) {
+        const mapped = mapChatError(errResult.error, errResult.message);
+        log = [
+          ...log,
+          {
+            role: "system",
+            text: mapped.text,
+            setupCta: mapped.setupCta,
+            raw: `${errResult.error ?? "unknown"}: ${errResult.message ?? ""}`,
+          },
+        ];
+        return;
+      }
+
+      const doneResult = done as ChatParseResponse | null;
+      const proposals = doneResult?.proposals ?? [];
+      if (streamIdx !== -1) {
+        if (proposals.length > 0) {
+          log[streamIdx]!.text =
+            `AI parser extracted ${proposals.length} expense${proposals.length === 1 ? "" : "s"} from ` +
+            `${doneResult?.fileName ?? statementPath}. Review below and choose what to import:`;
+          log[streamIdx]!.parseProposals = proposals.map((p) => ({ ...p, accepted: true }));
+          log[streamIdx]!.parseFileName = doneResult?.fileName ?? statementPath;
+          log[streamIdx]!.parseRelativePath = doneResult?.relativePath ?? statementPath;
+        } else {
+          log[streamIdx]!.text =
+            `The local AI couldn't find any expense transactions in ${doneResult?.fileName ?? statementPath}. ` +
+            "If this is a scanned image PDF, try downloading a CSV export from your bank instead.";
+        }
+      }
+    } finally {
+      busy = false;
+      streaming = false;
+      activeController = null;
+      void scrollToBottom();
+      persistLog();
+    }
+  }
+
+  function toggleParseProposal(msgIdx: number, propIdx: number) {
+    const m = log[msgIdx];
+    if (!m?.parseProposals || m.parseResolved) return;
+    const p = m.parseProposals[propIdx];
+    if (p) p.accepted = !p.accepted;
+  }
+
+  function setAllParseProposals(msgIdx: number, accepted: boolean) {
+    const m = log[msgIdx];
+    if (!m?.parseProposals || m.parseResolved) return;
+    for (const p of m.parseProposals) p.accepted = accepted;
+  }
+
+  async function applyParseProposals(msgIdx: number) {
+    if (busy || ws.activeId == null) return;
+    const m = log[msgIdx];
+    if (!m?.parseProposals || m.parseResolved) return;
+    const selected = m.parseProposals
+      .filter((p) => p.accepted)
+      .map((p) => ({
+        label: p.label,
+        amountDollars: p.amountDollars,
+        frequency: p.frequency,
+        categoryId: p.categoryId,
+        spendDate: p.spendDate,
+      }));
+    if (selected.length === 0) {
+      dismissParseProposals(msgIdx);
+      return;
+    }
+    busy = true;
+    try {
+      const res = await api.chat.parseApply({
+        workspaceId: ws.activeId,
+        relativePath: m.parseRelativePath,
+        proposals: selected,
+      });
+      if (res.ok) {
+        if (res.affectedResources && res.affectedResources.length > 0) {
+          invalidateResources(res.affectedResources);
+        }
+        log[msgIdx]!.parseResolved = "applied";
+        log[msgIdx]!.parseAppliedCount = res.added ?? 0;
+        log[msgIdx]!.parseSkippedDups = res.skippedDuplicates ?? 0;
+        if ((res.added ?? 0) > 0) {
+          triggerBackupReminderIfEligible();
+        }
+      } else {
+        log = [...log, { role: "system", text: `error: ${res.message ?? "import failed"}` }];
+      }
+    } catch (e) {
+      log = [...log, { role: "system", text: `network: ${(e as Error).message}` }];
+    } finally {
+      busy = false;
+      void refreshUndo();
+    }
+  }
+
+  function dismissParseProposals(msgIdx: number) {
+    const m = log[msgIdx];
+    if (!m?.parseProposals || m.parseResolved) return;
+    log[msgIdx]!.parseResolved = "dismissed";
+  }
+
+  // Consume prompts queued by other tabs (e.g. Import's "Parse with local AI" button).
+  $effect(() => {
+    const queued = shell.queuedChatPrompt;
+    if (!queued || busy) return;
+    const prompt = consumeQueuedChatPrompt();
+    if (prompt) {
+      void send(prompt);
+    }
+  });
+
   function onKey(e: KeyboardEvent) {
     if (slashOpen && filteredSlash.length > 0) {
       if (e.key === "ArrowDown") { e.preventDefault(); slashIdx = Math.min(filteredSlash.length - 1, slashIdx + 1); return; }
@@ -896,8 +1157,8 @@
       <Icon name="sparkles" size={14} />
     </span>
     <div style="flex: 1; display: flex; flex-direction: column; gap: 2px">
-      <strong style="font-size: 13px">Assistant</strong>
-      <div class="bk-text-3" style="font-size: 11px; display: flex; gap: 6px; align-items: center">
+      <strong style="font-size: calc(13px * var(--font-scale, 1))">Assistant</strong>
+      <div class="bk-text-3" style="font-size: calc(11px * var(--font-scale, 1)); display: flex; gap: 6px; align-items: center">
         <StatusDot status={statusDot} />
         <span data-testid="chat-status" data-mode={mode} title={chatStatus ? chatStatus.baseUrl : undefined}>
           {statusLabel}
@@ -972,7 +1233,7 @@
                 class="bk-btn bk-btn-sm bk-btn-primary"
                 data-testid={`chat-msg-setup-${i}`}
                 disabled={setupState.busy}
-                onclick={() => void startAssistantSetup()}
+                onclick={() => confirmAiDownload(() => void startAssistantSetup())}
               ><Icon name="download" size={12} /> Set up local LLM</button>
             {:else}
               <button
@@ -1076,6 +1337,74 @@
             {/if}
           </div>
         {/if}
+        {#if m.parsePickFiles && m.parsePickFiles.length > 0}
+          <div class="bk-pending" data-testid={`chat-parse-pick-${i}`}>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px">
+              {#each m.parsePickFiles as pf (pf.relativePath)}
+                <button
+                  type="button"
+                  class="bk-btn bk-btn-sm"
+                  disabled={busy}
+                  onclick={() => void send(`/parse ${pf.relativePath}`)}
+                >
+                  <Icon name="doc" size={12} /> {pf.fileName}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+        {#if m.parseProposals && m.parseProposals.length > 0}
+          {@const props = m.parseProposals}
+          <div class="bk-pending" data-testid={`chat-parse-review-${i}`} data-resolved={m.parseResolved ?? undefined}>
+            {#each props as prop, j (prop.id)}
+              <label class="bk-pending-row">
+                <input
+                  type="checkbox"
+                  checked={prop.accepted}
+                  disabled={busy || !!m.parseResolved}
+                  data-testid={`chat-parse-row-${i}-${j}`}
+                  onchange={() => toggleParseProposal(i, j)}
+                />
+                <span class="bk-pending-summary">
+                  <strong>{prop.label}</strong> · {formatDollars(prop.amountDollars)}
+                  <span class="bk-text-3" style="font-size: calc(11px * var(--font-scale, 1))">
+                    ({FREQUENCY_LABELS[prop.frequency as Frequency] ?? prop.frequency} · {prop.categoryName}{prop.spendDate ? ` · ${prop.spendDate}` : ""})
+                  </span>
+                </span>
+              </label>
+            {/each}
+            {#if m.parseResolved === "applied"}
+              <div class="bk-pending-status">
+                Imported {m.parseAppliedCount ?? 0} expense{(m.parseAppliedCount ?? 0) === 1 ? "" : "s"}{(m.parseSkippedDups ?? 0) > 0 ? ` (${m.parseSkippedDups} duplicate${m.parseSkippedDups === 1 ? "" : "s"} skipped)` : ""}
+              </div>
+            {:else if m.parseResolved === "dismissed"}
+              <div class="bk-pending-status">Dismissed</div>
+            {:else}
+              <div class="bk-pending-actions">
+                <button
+                  class="bk-btn bk-btn-sm bk-btn-primary"
+                  data-testid={`chat-parse-apply-${i}`}
+                  disabled={busy || props.every((p) => !p.accepted)}
+                  onclick={() => void applyParseProposals(i)}
+                >Import {props.filter((p) => p.accepted).length} selected</button>
+                {#if props.length > 1}
+                  <button
+                    class="bk-btn bk-btn-sm"
+                    data-testid={`chat-parse-all-${i}`}
+                    disabled={busy}
+                    onclick={() => setAllParseProposals(i, !props.every((p) => p.accepted))}
+                  >{props.every((p) => p.accepted) ? "Clear all" : "Select all"}</button>
+                {/if}
+                <button
+                  class="bk-btn bk-btn-sm bk-btn-danger"
+                  data-testid={`chat-parse-dismiss-${i}`}
+                  disabled={busy}
+                  onclick={() => dismissParseProposals(i)}
+                >Dismiss</button>
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/each}
     {#if busy && !streaming}
@@ -1091,12 +1420,12 @@
       <div class="bk-cta-strip" style="flex-direction: column; align-items: stretch; gap: 8px; margin: 0" data-testid="chat-setup-cta">
         <div style="display: flex; align-items: center; gap: 8px">
           <Icon name="sparkles" size={14} />
-          <strong style="font-size: 13px">Set up the assistant</strong>
+          <strong style="font-size: calc(13px * var(--font-scale, 1))">Set up the assistant</strong>
         </div>
-        <div class="bk-text-3" style="font-size: 12px">
-          The assistant runs a local model — a one-time ~1.3&nbsp;GB download. Nothing leaves your machine.
+        <div class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1))">
+          The assistant runs a local model on your PC (not online) — a one-time ~4.4&nbsp;GB download. Nothing leaves your machine.
         </div>
-        <div class="bk-text-3" style="font-size: 12px">
+        <div class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1))">
           Then you can ask things like “what can you do”, categorize expenses, or fetch tax tables.
         </div>
         {#if setupState.actionError}
@@ -1107,7 +1436,7 @@
             class="bk-btn bk-btn-sm bk-btn-primary"
             data-testid="chat-setup-start"
             disabled={setupState.busy}
-            onclick={() => void startAssistantSetup()}
+            onclick={() => confirmAiDownload(() => void startAssistantSetup())}
           ><Icon name="download" size={12} /> {setupState.busy ? "Starting…" : "Set up local LLM"}</button>
           <a class="bk-btn bk-btn-sm" href="/setup" data-testid="chat-setup-link">Options &amp; details →</a>
         </div>
@@ -1118,14 +1447,14 @@
       <div class="bk-progress-banner" style="flex-direction: column; align-items: stretch; gap: 8px; margin: 0" data-testid="chat-setup-progress">
         <div style="display: flex; align-items: center; gap: 10px">
           <span class="bk-spinner" aria-hidden="true"></span>
-          <span style="flex: 1; font-size: 12.5px">
+          <span style="flex: 1; font-size: calc(12.5px * var(--font-scale, 1))">
             Step {setupStepIndex} of 2 · {setupStep?.name ?? "Setting up…"}
           </span>
-          <span class="bk-num" style="font-size: 12px" data-testid="chat-setup-percent">{setupStep?.percent ?? 0}%</span>
+          <span class="bk-num" style="font-size: calc(12px * var(--font-scale, 1))" data-testid="chat-setup-percent">{setupStep?.percent ?? 0}%</span>
         </div>
         <div class="bk-progress" data-status={setupStep?.status}><i style:width="{setupStep?.percent ?? 0}%"></i></div>
         {#if setupStep?.message}
-          <div class="bk-text-3" style="font-size: 11px" data-testid="chat-setup-message">{setupStep.message}</div>
+          <div class="bk-text-3" style="font-size: calc(11px * var(--font-scale, 1))" data-testid="chat-setup-message">{setupStep.message}</div>
         {/if}
         <a class="bk-btn bk-btn-sm" href="/setup" style="align-self: flex-start" data-testid="chat-setup-link">Details →</a>
       </div>
@@ -1133,7 +1462,7 @@
   {:else if mode === "stopped"}
     <div class="bk-suggest">
       <div class="bk-cta-strip" style="flex-direction: column; align-items: stretch; gap: 8px; margin: 0" data-testid="chat-assistant-cta">
-        <div class="bk-text-3" style="font-size: 12px">
+        <div class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1))">
           The model is downloaded, but the local assistant server isn’t running.
         </div>
         {#if setupState.actionError}

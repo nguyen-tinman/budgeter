@@ -81,7 +81,7 @@
   <div class="lib-detail-hd">
     <div style="flex: 1; min-width: 0">
       <div class="bk-eyebrow">{file.issuerLabel}</div>
-      <div style="font-family: var(--font-display); font-size: 18px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+      <div style="font-family: var(--font-display); font-size: calc(18px * var(--font-scale, 1)); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
         {file.fileName}
       </div>
     </div>
@@ -93,7 +93,7 @@
     <div class="bk-eyebrow" style="margin-bottom: 8px">Metadata</div>
     <table class="bk-table">
       <tbody>
-        <tr><td>Path</td><td><span class="bk-mono" style="font-size: 12px">{file.relativePath}</span></td></tr>
+        <tr><td>Path</td><td><span class="bk-mono" style="font-size: calc(12px * var(--font-scale, 1))">{file.relativePath}</span></td></tr>
         <tr><td>Period</td><td>{file.periodLabel ?? "—"}</td></tr>
         <tr><td>Size</td><td>{fmtBytes(file.sizeBytes)}</td></tr>
         <tr><td>Status</td><td>{file.status}</td></tr>

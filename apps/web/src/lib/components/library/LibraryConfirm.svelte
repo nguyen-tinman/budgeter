@@ -41,14 +41,14 @@
       <tbody>
         {#each selectedFiles as f (f.id)}
           <tr>
-            <td><span class="bk-mono" style="font-size: 12px">{f.fileName}</span></td>
+            <td><span class="bk-mono" style="font-size: calc(12px * var(--font-scale, 1))">{f.fileName}</span></td>
             <td>{f.issuerLabel}</td>
             <td class="bk-cell-num">{f.txnCount.toLocaleString()}</td>
           </tr>
         {/each}
       </tbody>
     </table>
-    <p class="bk-text-3" style="font-size: 12px; margin-top: 8px; font-style: italic">
+    <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 8px; font-style: italic">
       {selectedFiles.length} file{selectedFiles.length === 1 ? "" : "s"} contribute candidates.
     </p>
   </div>
@@ -84,9 +84,9 @@
 >
   <div style="flex: 1">
     <div class="bk-eyebrow">Committing to</div>
-    <div class="bk-text" style="font-family: var(--font-display); font-size: 18px; margin-top: 4px">
+    <div class="bk-text" style="font-family: var(--font-display); font-size: calc(18px * var(--font-scale, 1)); margin-top: 4px">
       {workspace?.name ?? "—"}
-      <span class="bk-text-3" style="font-style: italic; font-size: 13px; margin-left: 8px">
+      <span class="bk-text-3" style="font-style: italic; font-size: calc(13px * var(--font-scale, 1)); margin-left: 8px">
         ({workspace?.kind ?? ""})
       </span>
     </div>

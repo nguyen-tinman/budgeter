@@ -6,9 +6,11 @@
     type SetupStatus,
     type LlamaModelsResponse,
     type TaxTable,
+    type DiagnosticsReport,
+    type DiagnosticRepairAction,
   } from "$lib/api.js";
   import { CATEGORIES } from "$lib/helpers.js";
-  import { setShellPref } from "$lib/appShellState.svelte.js";
+  import { setShellPref, confirmAiDownload } from "$lib/appShellState.svelte.js";
 
   import PageHead from "$lib/components/PageHead.svelte";
   import EdSection from "$lib/components/EdSection.svelte";
@@ -31,6 +33,38 @@
   let modelError = $state<string | null>(null);
   /** No GGUF on disk yet ⇒ the one-click setup IS the primary action here. */
   const anyModelPresent = $derived(!!models?.models.some((m) => m.present));
+
+  // Self-debug / diagnostics state
+  let diag = $state<DiagnosticsReport | null>(null);
+  let diagError = $state<string | null>(null);
+  let diagBusy = $state(false);
+  let diagNotice = $state<string | null>(null);
+  let diagCopied = $state(false);
+  let diagLogsOpen = $state(false);
+  let diagCopyHandle: ReturnType<typeof setTimeout> | null = null;
+
+  // One-click backup export state
+  let backupBusy = $state(false);
+  let backupNotice = $state<string | null>(null);
+  let backupError = $state<string | null>(null);
+
+  async function saveLocalBackup(): Promise<void> {
+    backupBusy = true;
+    backupNotice = null;
+    backupError = null;
+    try {
+      const r = await api.backup.exportSnapshot();
+      if (!r.ok) {
+        backupError = r.error ?? "Backup failed.";
+      } else {
+        backupNotice = `Saved ${r.fileName} (${formatBytes(r.sizeBytes ?? 0)}) in ./data/exports/.`;
+      }
+    } catch (e) {
+      backupError = (e as Error).message;
+    } finally {
+      backupBusy = false;
+    }
+  }
 
   // Tax-table state: sourced ENTIRELY from list_tax_tables (the DB), never
   // hardcoded. The dropdowns enumerate only the (year, jurisdiction, filing)
@@ -92,6 +126,60 @@
     }
   }
 
+  async function refreshDiagnostics(): Promise<void> {
+    try {
+      diag = await api.diagnostics.get();
+      diagError = null;
+    } catch (e) {
+      diagError = (e as Error).message;
+    }
+  }
+
+  async function runRepair(action: DiagnosticRepairAction): Promise<void> {
+    diagBusy = true;
+    diagNotice = null;
+    diagError = null;
+    try {
+      const r = await api.diagnostics.repair(action);
+      diagNotice = r.message;
+      await Promise.all([refreshDiagnostics(), refreshLlama(), refreshSetup()]);
+    } catch (e) {
+      diagError = (e as Error).message;
+    } finally {
+      diagBusy = false;
+    }
+  }
+
+  async function copyDiagnosticReport(): Promise<void> {
+    if (!diag) return;
+    try {
+      await navigator.clipboard.writeText(diag.reportText);
+      diagCopied = true;
+      if (diagCopyHandle) clearTimeout(diagCopyHandle);
+      diagCopyHandle = setTimeout(() => (diagCopied = false), 3000);
+    } catch {
+      diagNotice = "Clipboard unavailable — use Download report (.txt) instead.";
+    }
+  }
+
+  function downloadDiagnosticReport(): void {
+    if (!diag) return;
+    const blob = new Blob([diag.reportText], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `budgetkit-diagnostics-${diag.generatedAt.slice(0, 10)}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  const REPAIR_LABELS: Record<DiagnosticRepairAction, string> = {
+    "create-folders": "Create folders",
+    "reset-setup": "Reset stuck setup",
+    "restart-llama": "Restart AI engine",
+    "check-db": "Check database",
+  };
+
   async function refreshSetup(): Promise<void> {
     try {
       setup = await api.llama.setupStatus();
@@ -99,10 +187,7 @@
         clearInterval(setupPoll);
         setupPoll = null;
         if (setup.overall === "done") {
-          await refreshLlama();
-          // A new GGUF may now be present — refresh the picker so the newly
-          // downloaded model shows as available and selectable.
-          await refreshModels();
+          await Promise.all([refreshLlama(), refreshModels(), refreshDiagnostics()]);
         }
       }
     } catch (e) {
@@ -110,8 +195,8 @@
     }
   }
 
-  /** Download a specific registered model (defaults to the 2B if unset). */
-  async function startSetup(modelId?: string): Promise<void> {
+  /** Download a specific registered model (defaults to the registry default). */
+  async function runStartSetup(modelId?: string): Promise<void> {
     setupError = null;
     setupModelId = modelId ?? null;
     try {
@@ -121,6 +206,12 @@
     } catch (e) {
       setupError = (e as Error).message;
     }
+  }
+
+  function startSetup(modelId?: string): void {
+    confirmAiDownload(() => {
+      void runStartSetup(modelId);
+    });
   }
 
   /** Switch inference onto a downloaded model: persists it + restarts. */
@@ -149,13 +240,39 @@
     }
   }
 
+  let updateAvailable = $state<{ tag: string; assetName: string } | null>(null);
+  let updateNotice = $state<string | null>(null);
+
   async function updateLlama(): Promise<void> {
     llamaBusy = true;
+    llamaError = null;
+    updateNotice = null;
     try {
       const r = await api.llama.update({ dryRun: true });
-      llamaError = `Update check (dry-run): tag=${r.tag} asset=${r.assetName}`;
+      updateAvailable = { tag: r.tag, assetName: r.assetName };
+      updateNotice = `Latest available: ${r.tag} (${r.assetName})`;
+    } catch (e) {
+      llamaError = `Update check failed: ${(e as Error).message}`;
+    } finally {
+      llamaBusy = false;
+    }
+  }
+
+  async function applyLlamaUpdate(): Promise<void> {
+    llamaBusy = true;
+    llamaError = null;
+    updateNotice = "Stopping llama-server (if running) and downloading update…";
+    try {
+      if (llama?.status === "ready" || llama?.status === "starting") {
+        await api.llama.stop();
+      }
+      const r = await api.llama.update({ dryRun: false });
+      updateAvailable = null;
+      updateNotice = `Updated llama.cpp to ${r.tag} (${r.assetName}). Click Start to relaunch.`;
+      await refreshLlama();
     } catch (e) {
       llamaError = `Update failed: ${(e as Error).message}`;
+      updateNotice = null;
     } finally {
       llamaBusy = false;
     }
@@ -172,6 +289,7 @@
     void refreshLlama();
     void refreshModels();
     void refreshTaxTables();
+    void refreshDiagnostics();
     void refreshSetup().then(() => {
       if (setup && setup.overall === "running" && !setupPoll) {
         setupPoll = setInterval(refreshSetup, 1000);
@@ -182,6 +300,7 @@
   onDestroy(() => {
     if (setupPoll) clearInterval(setupPoll);
     if (copyHandle) clearTimeout(copyHandle);
+    if (diagCopyHandle) clearTimeout(diagCopyHandle);
   });
 
   // ---- Derived dropdown options + selected row, ALL from real DB rows. ----
@@ -283,7 +402,7 @@
         {#if llama}
           <div style="display: flex; gap: 10px; align-items: center">
             <StatusDot status={llama.status} />
-            <span style="font-family: var(--font-display); font-size: 22px; font-weight: 500">{llama.status}</span>
+            <span style="font-family: var(--font-display); font-size: calc(22px * var(--font-scale, 1)); font-weight: 500">{llama.status}</span>
           </div>
           <span class="ed-stat-inline">
             <span class="label">Backend</span>
@@ -291,12 +410,12 @@
           </span>
           <span class="ed-stat-inline">
             <span class="label">Port</span>
-            <span class="val bk-num" style="font-size: 18px">{llama.url.split(":").pop()}</span>
+            <span class="val bk-num" style="font-size: calc(18px * var(--font-scale, 1))">{llama.url.split(":").pop()}</span>
           </span>
           {#if llama.pid !== null}
             <span class="ed-stat-inline">
               <span class="label">PID</span>
-              <span class="val bk-num" style="font-size: 18px">{llama.pid}</span>
+              <span class="val bk-num" style="font-size: calc(18px * var(--font-scale, 1))">{llama.pid}</span>
             </span>
           {/if}
           {#if llama.external}
@@ -310,7 +429,7 @@
       </div>
 
       {#if llama?.backendWarning}
-        <p class="bk-text" style="color: var(--warning); margin: -8px 0 14px; font-size: 13px" data-testid="llama-backend-warning">{llama.backendWarning}</p>
+        <p class="bk-text" style="color: var(--warning); margin: -8px 0 14px; font-size: calc(13px * var(--font-scale, 1))" data-testid="llama-backend-warning">{llama.backendWarning}</p>
       {/if}
       {#if llama?.action}
         <!-- The launcher ran out of rungs: every model on disk needs a GPU and
@@ -320,7 +439,7 @@
           data-testid="llama-action"
           style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 0 0 14px; padding: 12px 14px; border: 1px solid var(--warning); border-radius: 10px"
         >
-          <p class="bk-text" style="margin: 0; flex: 1; min-width: 260px; font-size: 13px">{llama.action.message}</p>
+          <p class="bk-text" style="margin: 0; flex: 1; min-width: 260px; font-size: calc(13px * var(--font-scale, 1))">{llama.action.message}</p>
           <button
             type="button"
             class="bk-btn bk-btn-sm"
@@ -349,8 +468,16 @@
         <button class="bk-btn bk-btn-sm" data-testid="llama-update" disabled={llamaBusy} onclick={updateLlama}>
           <Icon name="refresh" size={12} /> Check for update
         </button>
+        {#if updateAvailable}
+          <button class="bk-btn bk-btn-sm bk-btn-primary" data-testid="llama-update-apply" disabled={llamaBusy} onclick={applyLlamaUpdate}>
+            <Icon name="download" size={12} /> Install {updateAvailable.tag}
+          </button>
+        {/if}
         <button class="bk-btn bk-btn-sm bk-btn-ghost" data-testid="llama-refresh" onclick={refreshLlama}>Refresh status</button>
       </div>
+      {#if updateNotice}
+        <p class="bk-text-3" style="margin: -10px 0 14px; font-size: calc(12px * var(--font-scale, 1))" data-testid="llama-update-notice">{updateNotice}</p>
+      {/if}
 
       <div data-testid="model-picker" style="margin-bottom: 22px; border-bottom: 1px solid var(--border); padding-bottom: 18px">
         <div class="bk-eyebrow" style="margin-bottom: 10px">Model</div>
@@ -377,10 +504,10 @@
                     onchange={() => selectModel(m.id)}
                   />
                   <span>
-                    <span style="font-family: var(--font-display); font-size: 16px; font-weight: 500">{m.label}</span>
-                    {#if m.sizeRank > 1}<Badge>smarter</Badge>{:else}<Badge>lighter</Badge>{/if}
+                    <span style="font-family: var(--font-display); font-size: calc(16px * var(--font-scale, 1)); font-weight: 500">{m.label}</span>
+                    {#if models.models.length === 1}<Badge>default</Badge>{:else if m.sizeRank > 1}<Badge>smarter</Badge>{:else}<Badge>lighter</Badge>{/if}
                     {#if models.recommended === m.id}<Badge>recommended</Badge>{/if}
-                    <span class="bk-text-3" style="display: block; font-size: 12px; margin-top: 2px">{m.blurb}</span>
+                    <span class="bk-text-3" style="display: block; font-size: calc(12px * var(--font-scale, 1)); margin-top: 2px">{m.blurb}</span>
                   </span>
                 </label>
                 {#if m.present}
@@ -403,12 +530,12 @@
             {/each}
           </div>
           {#if models.recommendedReason}
-            <p class="bk-text-3" style="font-size: 12px; margin-top: 10px" data-testid="model-recommendation">
+            <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 10px" data-testid="model-recommendation">
               {models.recommendedReason}
             </p>
           {/if}
-          <p class="bk-text-3" style="font-size: 12px; margin-top: 6px; font-style: italic">
-            Selecting a downloaded model restarts the assistant onto it and remembers it for next launch. If both are present, the larger (smarter) model is the default.
+          <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 6px; font-style: italic">
+            Selecting a downloaded model restarts the assistant onto it and remembers it for next launch.{#if models.models.length > 1} If multiple models are present, the larger one is the default.{/if}
           </p>
         {:else}
           <p class="bk-text" style="margin: 0">Loading models…</p>
@@ -421,24 +548,24 @@
             <Icon name="sparkles" size={13} /> One-click setup
           </div>
           <p class="bk-text" style="margin-bottom: 14px">
-            Downloads the latest llama.cpp build (Vulkan-preferred, CUDA / CPU fallback), then the bundled Qwen3.5‑2B‑MTP GGUF. Re-runs are idempotent — skips anything already on disk. Use the per-model Download buttons above to also fetch the smarter 4B.
+            Downloads the latest llama.cpp build (≥ b11454, Vulkan-preferred with CUDA / CPU fallback), then the bundled K2 Horizon 3.7B (bartowski imatrix Q6_K) GGUF. Re-runs are idempotent — skips anything already on disk and updates older llama.cpp builds automatically.
           </p>
 
           {#if setup}
             <div style="display: flex; flex-direction: column; gap: 10px" data-testid="setup-steps">
               {#each [setup.step1, setup.step2] as step, i (i)}
                 <div style="margin-bottom: 6px" data-testid={`setup-step-${i + 1}`} data-status={step.status}>
-                  <div style="display: flex; gap: 8px; align-items: baseline; font-size: 12px; margin-bottom: 4px">
+                  <div style="display: flex; gap: 8px; align-items: baseline; font-size: calc(12px * var(--font-scale, 1)); margin-bottom: 4px">
                     <span class="bk-text-3" style="font-style: italic">Step {i + 1}</span>
-                    <span style="flex: 1; font-family: var(--font-display); font-size: 14px">{step.name}</span>
+                    <span style="flex: 1; font-family: var(--font-display); font-size: calc(14px * var(--font-scale, 1))">{step.name}</span>
                     <span class="bk-num" data-testid={`setup-step-${i + 1}-percent`}>{step.percent}%</span>
                   </div>
                   <div class="bk-progress" data-status={step.status}><i style:width="{step.percent}%"></i></div>
                   {#if step.message}
-                    <div class="bk-text-3" style="font-size: 11px; margin-top: 4px" data-testid={`setup-step-${i + 1}-message`}>{step.message}</div>
+                    <div class="bk-text-3" style="font-size: calc(11px * var(--font-scale, 1)); margin-top: 4px" data-testid={`setup-step-${i + 1}-message`}>{step.message}</div>
                   {/if}
                   {#if step.bytesTotal > 0 && step.status !== "done"}
-                    <div class="bk-text-3 bk-num" style="font-size: 11px">
+                    <div class="bk-text-3 bk-num" style="font-size: calc(11px * var(--font-scale, 1))">
                       {formatBytes(step.bytesDone)} / {formatBytes(step.bytesTotal)}
                     </div>
                   {/if}
@@ -447,7 +574,7 @@
             </div>
             {#if setup.overall === "done"}
               <p class="bk-text" style="color: var(--positive); margin-top: 8px" data-testid="setup-done">
-                All set. Click Start to launch llama-server.
+                All set — BudgetKit launches the AI assistant automatically once setup finishes.
               </p>
             {:else if setup.overall === "error"}
               <p class="bk-text" style="color: var(--negative); margin-top: 8px" data-testid="setup-overall-error">{setup.error}</p>
@@ -491,20 +618,21 @@
           {/if}
         </div>
         <div>
-          <div class="bk-eyebrow" style="margin-bottom: 10px">Tips</div>
+          <div class="bk-eyebrow" style="margin-bottom: 10px">Good to know</div>
           <p class="bk-text" style="margin-bottom: 8px">
-            Sampler + binary settings (temperature, top‑K, top‑P, context length, GPU layers, etc.) come from <code class="bk-mono">llama_profiles</code> and are editable via the API.
+            The local assistant is completely optional — budgeting, taxes, statement imports, and retirement math all work without downloading it.
           </p>
-          <p class="bk-text">
-            In dev mode (<code class="bk-mono">LLAMA_SERVER_URL</code> set) the launcher reports "external" and won't spawn a subprocess.
+          <p class="bk-text" style="margin-bottom: 8px">
+            Once downloaded (~4.4 GB), everything runs offline on your own computer. If anything goes wrong, use <strong>Diagnostics &amp; self-debug</strong> below.
           </p>
-          <p class="bk-text" style="margin-top: 8px">
-            A live activity log lands with M11 — for now, check <code class="bk-mono">./data/llama-server.log</code> directly.
-          </p>
-          <p class="bk-text" style="margin-top: 8px">
-            If setup wedges mid-run (stuck on "running"), force-reset it:
-            <code class="bk-mono">POST /api/llama/setup/reset</code> with <code class="bk-mono">{'{'}"force":true{'}'}</code>.
-          </p>
+          <details style="margin-top: 12px">
+            <summary class="bk-text-3" style="cursor: pointer; font-size: calc(12px * var(--font-scale, 1))">Advanced &amp; developer notes</summary>
+            <p class="bk-text-3" style="margin-top: 8px; font-size: calc(12px * var(--font-scale, 1))">
+              Engine settings (temperature, context length, GPU layers) are stored in <code class="bk-mono">llama_profiles</code>.
+              Setting <code class="bk-mono">LLAMA_SERVER_URL</code> connects to an external server without spawning a subprocess.
+              Startup and fallback events are logged locally in <code class="bk-mono">./data/logs/budgetkit.log</code>.
+            </p>
+          </details>
         </div>
       </div>
     </div>
@@ -512,25 +640,175 @@
 
   <EdSection
     num={2}
-    title="Database backup & restore"
-    deck="Versioned .db bundles with SHA-256 manifests. Imports auto-backup the live DB to ./data/backups before swapping."
+    title="Diagnostics & self-debug"
+    deck="Health checks, one-click fixes, and redacted reports. Safe to share — contains no merchant names, dollar amounts, or chat messages."
   >
-    <p class="bk-text">
-      <strong>Export</strong> writes a versioned <code class="bk-mono">.db</code> + sidecar JSON manifest under <code class="bk-mono">./data/exports/</code>.
-      <strong>Import</strong> validates the manifest (schema_version, SHA-256, size), auto-backs up the current DB to
-      <code class="bk-mono">./data/backups/</code>, then atomically swaps via rename-aside.
-    </p>
-    <p class="bk-text" style="margin-top: 8px">
-      Use the CLIs for now: <code class="bk-mono">pnpm --filter @budgetkit/api db:export</code> and
-      <code class="bk-mono">db:import &lt;bundle&gt;</code>. UI lands with M11.
-    </p>
+    <div data-testid="diagnostics-panel">
+      <div class="bk-toolbar" style="margin-bottom: 14px; flex-wrap: wrap">
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm bk-btn-primary"
+          data-testid="diag-refresh"
+          disabled={diagBusy}
+          onclick={() => void refreshDiagnostics()}
+        >
+          <Icon name="refresh" size={12} /> Run self-check
+        </button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="diag-repair-db"
+          disabled={diagBusy}
+          onclick={() => void runRepair("check-db")}
+        >
+          Check database
+        </button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="diag-repair-folders"
+          disabled={diagBusy}
+          onclick={() => void runRepair("create-folders")}
+        >
+          Create folders
+        </button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="diag-repair-setup"
+          disabled={diagBusy}
+          onclick={() => void runRepair("reset-setup")}
+        >
+          Reset stuck setup
+        </button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="diag-copy"
+          disabled={!diag}
+          onclick={() => void copyDiagnosticReport()}
+        >
+          {diagCopied ? "Copied report" : "Copy report"}
+        </button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm bk-btn-ghost"
+          data-testid="diag-download"
+          disabled={!diag}
+          onclick={downloadDiagnosticReport}
+        >
+          <Icon name="download" size={12} /> Download .txt
+        </button>
+      </div>
+
+      {#if diagNotice}
+        <p class="bk-text" style="color: var(--positive); margin: 0 0 12px; font-size: calc(13px * var(--font-scale, 1))" data-testid="diag-notice">{diagNotice}</p>
+      {/if}
+      {#if diagError}
+        <p class="bk-text" style="color: var(--negative); margin: 0 0 12px; font-size: calc(13px * var(--font-scale, 1))" data-testid="diag-error">{diagError}</p>
+      {/if}
+
+      {#if diag}
+        <div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px" data-testid="diag-checks">
+          {#each diag.checks as c (c.id)}
+            <div
+              data-testid={`diag-check-${c.id}`}
+              data-status={c.status}
+              style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid {c.status === 'error' ? 'var(--negative)' : c.status === 'warn' ? 'var(--warning)' : 'var(--border)'}; border-radius: 8px"
+            >
+              <span
+                style="min-width: 48px; text-align: center; font-family: var(--font-mono); font-size: calc(11px * var(--font-scale, 1)); font-weight: 600; padding: 2px 6px; border-radius: 4px; color: {c.status === 'ok' ? 'var(--positive)' : c.status === 'warn' ? 'var(--warning)' : 'var(--negative)'}; background: var(--surface-2)"
+              >
+                {c.status === "ok" ? "OK" : c.status === "warn" ? "WARN" : "FIX"}
+              </span>
+              <div style="flex: 1; min-width: 220px">
+                <div style="font-family: var(--font-display); font-size: calc(14px * var(--font-scale, 1)); font-weight: 500">{c.label}</div>
+                <div class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1))">{c.summary}</div>
+                {#if c.fix && c.status !== "ok"}
+                  <div class="bk-text" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 2px; color: var(--warning)">{c.fix}</div>
+                {/if}
+              </div>
+              {#if c.repairAction && c.status !== "ok"}
+                <button
+                  type="button"
+                  class="bk-btn bk-btn-sm"
+                  disabled={diagBusy}
+                  onclick={() => void runRepair(c.repairAction!)}
+                >
+                  {REPAIR_LABELS[c.repairAction]}
+                </button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm bk-btn-ghost"
+          data-testid="diag-logs-toggle"
+          onclick={() => (diagLogsOpen = !diagLogsOpen)}
+        >
+          {diagLogsOpen ? "Hide recent events" : `Show recent events (${diag.logs.length})`}
+        </button>
+
+        {#if diagLogsOpen}
+          <pre
+            class="bk-mono"
+            data-testid="diag-logs"
+            style="margin-top: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: calc(11px * var(--font-scale, 1)); line-height: 1.5; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word"
+          >{diag.logs.length === 0 ? "No events logged yet." : diag.logs.map((l) => `${l.ts} [${l.level.toUpperCase()}] ${l.source}: ${l.message}`).join("\n")}</pre>
+        {/if}
+      {:else}
+        <p class="bk-text" style="margin: 0">Running checks…</p>
+      {/if}
+    </div>
   </EdSection>
 
   <EdSection
     num={3}
-    title="Tax tables"
-    deck="Brackets the app actually has on hand. The dropdowns list only the years, jurisdictions, and filing statuses present in the database; values below come straight from those rows."
+    title="Database backup & restore"
+    deck="Save a verified copy of your budget anytime. Everything lives in a single private database file on your computer."
   >
+    <div class="bk-toolbar" style="margin-bottom: 12px; flex-wrap: wrap">
+      <a
+        href={api.backup.downloadUrl}
+        download
+        class="bk-btn bk-btn-sm bk-btn-primary"
+        data-testid="backup-download-btn"
+      >
+        <Icon name="download" size={12} /> Download backup (.db)
+      </a>
+      <button
+        type="button"
+        class="bk-btn bk-btn-sm"
+        data-testid="backup-snapshot-btn"
+        disabled={backupBusy}
+        onclick={() => void saveLocalBackup()}
+      >
+        {backupBusy ? "Saving…" : "Save local snapshot"}
+      </button>
+    </div>
+    {#if backupNotice}
+      <p class="bk-text" style="color: var(--positive); margin: 0 0 10px; font-size: calc(13px * var(--font-scale, 1))" data-testid="backup-notice">{backupNotice}</p>
+    {/if}
+    {#if backupError}
+      <p class="bk-text" style="color: var(--negative); margin: 0 0 10px; font-size: calc(13px * var(--font-scale, 1))" data-testid="backup-error">{backupError}</p>
+    {/if}
+    <p class="bk-text-3" style="font-size: calc(12.5px * var(--font-scale, 1))">
+      <strong>Download backup</strong> saves a clean copy to your Downloads folder (and keeps a verified snapshot + manifest in <code class="bk-mono">./data/exports/</code>).
+      To restore on another PC, close BudgetKit and replace <code class="bk-mono">data\budgetkit.db</code> with your backup file.
+    </p>
+  </EdSection>
+
+  <EdSection
+    num={4}
+    title="Tax tables (reference)"
+    deck="Read-only lookup of the federal and California tax brackets stored in your database. To change your workspace's Single / Married filing status or state tax option, open the Budget tab → Incomes."
+  >
+    <p class="bk-text-3" style="margin: 0 0 12px; font-size: calc(12.5px * var(--font-scale, 1))">
+      Looking to switch Single vs Married or turn off California state tax?
+      <a href="/budget#incomes" style="color: var(--accent)">Change your tax settings on Budget → Incomes</a>.
+    </p>
     <div data-testid="tax-tables-panel">
       {#if taxTablesError}
         <p class="bk-text" style="color: var(--negative); margin: 0 0 14px" data-testid="tax-tables-error">{taxTablesError}</p>
@@ -577,7 +855,7 @@
                   {/each}
                 </tbody>
               </table>
-              <p class="bk-text-3" style="margin-top: 8px; font-size: 12px">
+              <p class="bk-text-3" style="margin-top: 8px; font-size: calc(12px * var(--font-scale, 1))">
                 Standard deduction: <span class="bk-num">{fmtMoney(selectedTable.standardDeductionDollars)}</span>
               </p>
             {:else}
@@ -596,7 +874,7 @@
                 <Icon name="sparkles" size={12} />
                 {copiedPrompt ? "Copied — paste into the assistant →" : `Fetch ${taxYear} from ${taxJurisdiction === "federal" ? "IRS" : "FTB"} via the assistant`}
               </button>
-              <p class="bk-text-3" style="margin-top: 8px; font-size: 12px; font-style: italic">
+              <p class="bk-text-3" style="margin-top: 8px; font-size: calc(12px * var(--font-scale, 1)); font-style: italic">
                 Opens the assistant and copies a ready-to-send prompt to your clipboard. Paste it into the chat and confirm the preview to write the row.
               </p>
             {/if}
@@ -607,22 +885,22 @@
   </EdSection>
 
   <EdSection
-    num={4}
+    num={5}
     title="Categories"
     deck={`${CATEGORIES.length} active. Recurring detection will reuse these for auto-categorization.`}
   >
     <div style="display: flex; flex-wrap: wrap; gap: 8px">
       {#each CATEGORIES as c (c.id)}
         <span
-          style="display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); font-size: 13px; font-family: var(--font-display)"
+          style="display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); font-size: calc(13px * var(--font-scale, 1)); font-family: var(--font-display)"
         >
           <span style:background={c.color} style="width: 9px; height: 9px; border-radius: 50%"></span>
           {c.name}
         </span>
       {/each}
     </div>
-    <p class="bk-text-3" style="margin-top: 12px; font-size: 12px; font-style: italic">
-      Category editor lands with M11; for now this is the seeded set.
+    <p class="bk-text-3" style="margin-top: 12px; font-size: calc(12px * var(--font-scale, 1)); font-style: italic">
+      Seeded default categories used for manual budgeting and auto-categorization.
     </p>
   </EdSection>
 

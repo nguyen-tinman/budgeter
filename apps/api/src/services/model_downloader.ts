@@ -2,8 +2,8 @@
 // /api/llama/setup orchestrator and (separately) testable on its own.
 //
 // Portability: caller provides absolute destination + URL — no project-root
-// assumptions live in here. The default URL for the bundled Qwen3.5-2B-MTP
-// is hardcoded in the orchestrator, not this module.
+// assumptions live in here. The default URL for the bundled K2-Horizon-3.7B
+// is hardcoded in the orchestrator (via MODEL_REGISTRY), not this module.
 //
 // Integrity (C5): every download is SHA-256-hashed WHILE streaming and
 // verified against the checked-in manifest (model_digests.ts, keyed by the

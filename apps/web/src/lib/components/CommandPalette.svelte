@@ -3,6 +3,7 @@
   import Icon from "./Icon.svelte";
   import { goto } from "$app/navigation";
   import { workspaceState, setActiveWorkspace } from "$lib/workspace.svelte.js";
+  import { startTour } from "$lib/appShellState.svelte.js";
 
   interface Props {
     onclose: () => void;
@@ -25,16 +26,23 @@
   let q = $state("");
   let idx = $state(0);
 
+  const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
+  const chatShortcut = isMac ? "⌥A" : "Alt+A";
+
   const allItems = $derived<CmdItem[]>([
-    { group: "Navigate", icon: "dashboard", label: "Go to Dashboard", keys: "G D", run: () => void goto("/") },
-    { group: "Navigate", icon: "wallet",    label: "Go to Budget",    keys: "G B", run: () => void goto("/budget") },
-    { group: "Navigate", icon: "planning",  label: "Go to Planning",  keys: "G P", run: () => void goto("/planning") },
-    { group: "Navigate", icon: "settings",  label: "Go to Setup",     keys: "G S", run: () => void goto("/setup") },
-    { group: "Actions",  icon: "plus",      label: "Add expense…",    keys: "N E", run: () => { void goto("/budget"); setTimeout(() => document.querySelector<HTMLElement>('[data-testid="new-expense-label"]')?.focus(), 50); } },
-    { group: "Actions",  icon: "plus",      label: "Add income…",     keys: "N I", run: () => { void goto("/budget"); setTimeout(() => document.querySelector<HTMLElement>('[data-testid="new-income-label"]')?.focus(), 50); } },
-    { group: "Actions",  icon: "wand",      label: "New scenario…",   keys: "N S", run: () => onmodal?.("new-scenario") },
-    { group: "Actions",  icon: "chat",      label: chatOpen ? "Hide assistant" : "Show assistant", keys: "⌥ A", run: () => onchattoggle?.() },
-    { group: "Workspaces", icon: "globe", label: "Switch workspace…", keys: "W", run: () => {} },
+    { group: "Navigate", icon: "dashboard", label: "Go to Dashboard", keys: "", run: () => void goto("/") },
+    { group: "Navigate", icon: "wallet",    label: "Go to Budget",    keys: "", run: () => void goto("/budget") },
+    { group: "Navigate", icon: "upload",    label: "Go to Import",    keys: "", run: () => void goto("/library") },
+    { group: "Navigate", icon: "planning",  label: "Go to Planning",  keys: "", run: () => void goto("/planning") },
+    { group: "Navigate", icon: "doc",       label: "Go to Trends",    keys: "", run: () => void goto("/trends") },
+    { group: "Navigate", icon: "wand",      label: "Go to Custom",    keys: "", run: () => void goto("/custom") },
+    { group: "Navigate", icon: "settings",  label: "Go to Setup",     keys: "", run: () => void goto("/setup") },
+    { group: "Navigate", icon: "settings",  label: "Go to Options",   keys: "", run: () => void goto("/options") },
+    { group: "Actions",  icon: "plus",      label: "Add expense…",    keys: "", run: () => { void goto("/budget"); setTimeout(() => document.querySelector<HTMLElement>('[data-testid="new-expense-label"]')?.focus(), 100); } },
+    { group: "Actions",  icon: "plus",      label: "Add income…",     keys: "", run: () => { void goto("/budget"); setTimeout(() => document.querySelector<HTMLElement>('[data-testid="new-income-label"]')?.focus(), 100); } },
+    { group: "Actions",  icon: "wand",      label: "New scenario…",   keys: "", run: () => onmodal?.("new-scenario") },
+    { group: "Actions",  icon: "doc",       label: "Take intro tour…", keys: "", run: () => startTour() },
+    { group: "Actions",  icon: "chat",      label: chatOpen ? "Hide assistant" : "Show assistant", keys: chatShortcut, run: () => onchattoggle?.() },
     ...ws.list.map<CmdItem>((w) => ({
       group: "Workspaces" as const,
       icon: "wallet",
@@ -107,7 +115,9 @@
             >
               <span class="bk-cmd-icon"><Icon name={it.icon} size={16} /></span>
               <span>{it.label}</span>
-              <span class="bk-cmd-desc"><span class="bk-kbd">{it.keys}</span></span>
+              {#if it.keys}
+                <span class="bk-cmd-desc"><span class="bk-kbd">{it.keys}</span></span>
+              {/if}
             </button>
           {/each}
         </div>

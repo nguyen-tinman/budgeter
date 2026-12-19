@@ -3,7 +3,7 @@
   import PageHead from "$lib/components/PageHead.svelte";
   import EdSection from "$lib/components/EdSection.svelte";
   import Badge from "$lib/components/Badge.svelte";
-  import { shellState, setShellPref } from "$lib/appShellState.svelte.js";
+  import { shellState, setShellPref, resetShellPrefs, startTour, openWelcome } from "$lib/appShellState.svelte.js";
   import { api, type LlamaModelsResponse } from "$lib/api.js";
 
   const shell = shellState();
@@ -91,7 +91,7 @@
             {(shell.fontScale * 100).toFixed(0)}%
           </span>
         </div>
-        <p class="bk-text-3" style="font-size: 12px; margin-top: 8px; font-style: italic">
+        <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 8px; font-style: italic">
           Base body size is 13px; scale multiplies everything.
         </p>
       </div>
@@ -106,8 +106,8 @@
           />
           <span class="bk-text">Use JetBrains Mono for figures</span>
         </label>
-        <p class="bk-text-3" style="font-size: 12px; margin-top: 8px; font-style: italic">
-          Off falls back to the UI sans-serif for numbers (saves a font request).
+        <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 8px; font-style: italic">
+          Off uses the UI sans-serif (Manrope) for figures instead of JetBrains Mono.
         </p>
       </div>
     </div>
@@ -159,8 +159,8 @@
       />
       <span class="bk-text">Open the assistant panel on app load</span>
     </label>
-    <p class="bk-text-3" style="font-size: 12px; margin-top: 8px; font-style: italic">
-      Takes effect on the next page load. You can always toggle it from the chat icon in the top nav.
+    <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 8px; font-style: italic">
+      Takes effect on the next page load. You can also toggle it anytime with the chat icon or Alt+A.
     </p>
   </EdSection>
 
@@ -188,13 +188,13 @@
             />
             <span>
               <span class="bk-text" style="font-weight: 500">{m.label}</span>
-              {#if m.sizeRank > 1}<Badge>smarter</Badge>{:else}<Badge>default</Badge>{/if}
-              {#if !m.present}<span class="bk-text-3" style="font-size: 12px"> — not downloaded</span>{/if}
+              {#if models.models.length === 1 || m.sizeRank <= 1}<Badge>default</Badge>{:else}<Badge>smarter</Badge>{/if}
+              {#if !m.present}<span class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1))"> — not downloaded</span>{/if}
             </span>
           </label>
         {/each}
       </div>
-      <p class="bk-text-3" style="font-size: 12px; margin-top: 10px; font-style: italic">
+      <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 10px; font-style: italic">
         Switching restarts the assistant and remembers your choice for next launch. To download a model, visit <a href="/setup" style="color: var(--accent)">Setup</a>.
       </p>
     {:else}
@@ -203,9 +203,31 @@
   </EdSection>
 
   <div class="ed-footnotes">
-    <div>
-      <b>Where these live.</b> Settings persist to <code class="bk-mono">localStorage</code> under
-      <code class="bk-mono">budgetkit.editorial.prefs.v1</code>. Clearing site data resets them to defaults.
+    <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: space-between">
+      <span>
+        <b>Where these live.</b> Settings persist to <code class="bk-mono">localStorage</code> under
+        <code class="bk-mono">budgetkit.editorial.prefs.v1</code>. Clearing site data resets them to defaults.
+      </span>
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="opt-replay-welcome"
+          onclick={() => openWelcome()}
+        >Show welcome screen</button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="opt-replay-tour"
+          onclick={() => startTour()}
+        >Replay intro tour</button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="opt-reset"
+          onclick={() => resetShellPrefs()}
+        >Reset to defaults</button>
+      </div>
     </div>
   </div>
 </article>

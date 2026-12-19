@@ -8,7 +8,8 @@
     "build": "pnpm --filter @budgetkit/core build && pnpm --filter @budgetkit/db build && pnpm --filter @budgetkit/api build && pnpm --filter @budgetkit/web build && pnpm --filter @budgetkit/mcp build",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck",
-    "verify": "pnpm -r test && pnpm -r typecheck && pnpm build"
+    "verify": "pnpm -r test && pnpm -r typecheck && pnpm build",
+    "package:win": "node scripts/package-win64.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.0.1",

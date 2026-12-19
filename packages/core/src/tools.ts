@@ -2201,6 +2201,23 @@ const catalogue_expenses: ToolDef = {
           },
         },
       },
+      aiParseSuggestions: {
+        type: "array",
+        description:
+          "Files whose template was unrecognized (fell back to best-effort parsing or yielded 0 transactions / errors) where the local AI parser (/parse <file>) is recommended.",
+        items: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            relativePath: { type: "string" },
+            fileName: { type: "string" },
+            reason: { type: "string" },
+            extractedCount: { type: "integer" },
+            message: { type: "string" },
+            promptCommand: { type: "string" },
+          },
+        },
+      },
       committedIds: {
         type: "array",
         items: { type: "integer" },
@@ -2294,31 +2311,109 @@ const catalogue_expenses: ToolDef = {
     // still what catalogueExpenses() needs for cross-file recurring detection.
     const allTxns: RawTxn[] = [];
     const fileGroups: Array<{ filePath: string; txns: RawTxn[] }> = [];
+    const aiParseSuggestions: Array<{
+      path: string;
+      relativePath: string;
+      fileName: string;
+      reason: "best_effort" | "no_transactions" | "unsupported_format" | "parse_error";
+      extractedCount: number;
+      message: string;
+      promptCommand: string;
+    }> = [];
     let parsedFiles = 0;
+    const toRel = (fp: string): string =>
+      pathMod.relative(pathMod.resolve("."), fp).split(pathMod.sep).join("/");
     for (const fp of validPaths) {
       const ext = fp.split(".").pop()?.toLowerCase() ?? "";
+      const relativePath = toRel(fp);
+      const fileName = pathMod.basename(fp);
+      const promptCommand = `/parse ${relativePath}`;
       try {
         let txns: RawTxn[];
+        let bestEffort = false;
+        let warnings: string[] = [];
         if (ext === "pdf") {
-          txns = (await parseChasePdf(fp)).txns;
+          const parsed = await parseChasePdf(fp);
+          txns = parsed.txns;
+          bestEffort = Boolean(parsed.bestEffort);
+          warnings = parsed.warnings;
         } else if (ext === "xlsx" || ext === "xls") {
-          txns = parseAmexXlsx(fp).txns;
+          const parsed = parseAmexXlsx(fp);
+          txns = parsed.txns;
+          bestEffort = Boolean(parsed.bestEffort);
+          warnings = parsed.warnings;
         } else if (ext === "csv") {
           const parsed = parseStatementCsv(fp);
-          if (parsed.txns.length === 0 && parsed.warnings.length > 0) {
-            parseErrors.push({ path: fp, error: parsed.warnings.join("; ") });
+          txns = parsed.txns;
+          bestEffort = Boolean(parsed.bestEffort);
+          warnings = parsed.warnings;
+          if (txns.length === 0 && warnings.length > 0) {
+            parseErrors.push({ path: fp, error: warnings.join("; ") });
+            aiParseSuggestions.push({
+              path: fp,
+              relativePath,
+              fileName,
+              reason: "no_transactions",
+              extractedCount: 0,
+              message: warnings[0] ?? "Unrecognized CSV template — no transactions extracted.",
+              promptCommand,
+            });
             continue;
           }
-          txns = parsed.txns;
         } else {
-          parseErrors.push({ path: fp, error: `unsupported extension .${ext}` });
+          const msg = `unsupported extension .${ext}`;
+          parseErrors.push({ path: fp, error: msg });
+          aiParseSuggestions.push({
+            path: fp,
+            relativePath,
+            fileName,
+            reason: "unsupported_format",
+            extractedCount: 0,
+            message: `Unsupported file template (.${ext}) — try the local AI parser.`,
+            promptCommand,
+          });
           continue;
+        }
+        if (bestEffort) {
+          aiParseSuggestions.push({
+            path: fp,
+            relativePath,
+            fileName,
+            reason: "best_effort",
+            extractedCount: txns.length,
+            message:
+              warnings[0] ??
+              `Unrecognized template — best-effort extracted ${txns.length} transaction${txns.length === 1 ? "" : "s"}.`,
+            promptCommand,
+          });
+        } else if (txns.length === 0) {
+          aiParseSuggestions.push({
+            path: fp,
+            relativePath,
+            fileName,
+            reason: "no_transactions",
+            extractedCount: 0,
+            message:
+              warnings[0] ??
+              `No transactions matched built-in templates in ${fileName}.`,
+            promptCommand,
+          });
         }
         allTxns.push(...txns);
         fileGroups.push({ filePath: fp, txns });
         parsedFiles++;
       } catch (e) {
-        parseErrors.push({ path: fp, error: (e as Error).message });
+        const errMsg = (e as Error).message;
+        parseErrors.push({ path: fp, error: errMsg });
+        aiParseSuggestions.push({
+          path: fp,
+          relativePath,
+          fileName,
+          reason: "parse_error",
+          extractedCount: 0,
+          message: errMsg,
+          promptCommand,
+        });
       }
     }
 
@@ -2479,6 +2574,7 @@ const catalogue_expenses: ToolDef = {
       aliasCandidates: result.aliasCandidates,
       parsedFiles,
       parseErrors,
+      ...(aiParseSuggestions.length > 0 ? { aiParseSuggestions } : {}),
       ...(a.commit
         ? { committedIds, skippedDuplicates, importedFiles, importedTxns, alreadyImported }
         : {}),
@@ -2488,6 +2584,7 @@ const catalogue_expenses: ToolDef = {
       aliasCandidates: typeof result.aliasCandidates;
       parsedFiles: number;
       parseErrors: Array<{ path: string; error: string }>;
+      aiParseSuggestions?: typeof aiParseSuggestions;
       committedIds?: number[];
       skippedDuplicates?: Array<{
         label: string;
@@ -3135,6 +3232,8 @@ const get_tax_settings: ToolDef = {
       ficaSsRate: { type: "number" },
       ficaMedicareRate: { type: "number" },
       retirementEffectiveTaxRate: { type: "number" },
+      stateTaxMode: { type: "string" },
+      flatStateTaxRate: { type: "number" },
     },
   },
   // No try/catch: a missing tax_settings row is a real error the model should
@@ -3270,6 +3369,17 @@ const update_tax_settings: ToolDef = {
         minimum: 0,
         maximum: 1,
         description: "Effective tax rate applied to traditional balances at retirement, as a fraction.",
+      },
+      stateTaxMode: {
+        type: "string",
+        enum: ["ca", "none", "flat"],
+        description: "State tax model: 'ca' (California brackets + CA SDI), 'none' (no state income tax), or 'flat' (flat percentage).",
+      },
+      flatStateTaxRate: {
+        type: "number",
+        minimum: 0,
+        maximum: 1,
+        description: "Flat state income tax rate as a fraction (e.g. 5% = 0.05) when stateTaxMode is 'flat'.",
       },
     },
     required: ["workspaceId"],

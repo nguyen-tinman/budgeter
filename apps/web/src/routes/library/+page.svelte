@@ -7,9 +7,17 @@
     type StatementFileRich,
   } from "$lib/api.js";
   import { workspaceState } from "$lib/workspace.svelte.js";
-  import { invalidateResources, onInvalidate } from "$lib/appShellState.svelte.js";
+  import {
+    shellState,
+    dismissImportNotice,
+    openChatWithPrompt,
+    triggerBackupReminderIfEligible,
+    invalidateResources,
+    onInvalidate,
+  } from "$lib/appShellState.svelte.js";
 
   import PageHead from "$lib/components/PageHead.svelte";
+  import Icon from "$lib/components/Icon.svelte";
   import LibraryStats from "$lib/components/library/LibraryStats.svelte";
   import LibraryPhases from "$lib/components/library/LibraryPhases.svelte";
   import LibraryBrowse from "$lib/components/library/LibraryBrowse.svelte";
@@ -21,11 +29,15 @@
   type Issuer = "chase" | "amex_gold" | "amex_plat" | "unknown";
 
   const ws = workspaceState();
+  const shell = shellState();
 
   // ── Server state ─────────────────────────────────────────────────────
   let files = $state<StatementFileRich[]>([]);
   let filesLoading = $state(true);
   let filesError = $state<string | null>(null);
+  let uploadBusy = $state(false);
+  let dragOver = $state(false);
+  let fileInputEl: HTMLInputElement | null = $state(null);
 
   let preview = $state<CatalogueResult | null>(null);
   let previewLoading = $state(false);
@@ -76,6 +88,48 @@
       filesError = (e as Error).message;
     } finally {
       if (gen === wsGen) filesLoading = false;
+    }
+  }
+
+  async function handleUploadFiles(fileList: FileList | File[] | null): Promise<void> {
+    if (!fileList || fileList.length === 0 || uploadBusy) return;
+    uploadBusy = true;
+    filesError = null;
+    filesNotice = null;
+    try {
+      const res = await api.uploadStatements(fileList);
+      const added = res.saved.filter((s) => !s.duplicate).length;
+      const dups = res.saved.filter((s) => s.duplicate).length;
+      const parts: string[] = [];
+      if (added > 0) parts.push(`Added ${added} statement file${added === 1 ? "" : "s"}`);
+      if (dups > 0) parts.push(`${dups} already uploaded`);
+      if (res.rejected.length > 0) {
+        filesError = res.rejected.map((r) => `${r.fileName}: ${r.reason}`).join(" · ");
+      }
+      if (parts.length > 0) filesNotice = `${parts.join(" · ")}. Select files below and click Preview candidates.`;
+      if (res.saved.length > 0) {
+        await refreshFiles();
+        // Auto-select newly uploaded files so the user can jump straight to Preview.
+        const uploadedNames = new Set(res.saved.map((s) => s.fileName));
+        const next = new Set(selectedIds);
+        for (const f of files) {
+          if (uploadedNames.has(f.fileName)) next.add(f.id);
+        }
+        selectedIds = next;
+      }
+    } catch (e) {
+      filesError = (e as Error).message;
+    } finally {
+      uploadBusy = false;
+      if (fileInputEl) fileInputEl.value = "";
+    }
+  }
+
+  function onDropFiles(e: DragEvent): void {
+    e.preventDefault();
+    dragOver = false;
+    if (e.dataTransfer?.files?.length) {
+      void handleUploadFiles(e.dataTransfer.files);
     }
   }
 
@@ -141,6 +195,9 @@
       acceptedKeys = new Set();
       preview = null;
       await refreshFiles();
+      if ((lastCommitCount ?? 0) > 0) {
+        triggerBackupReminderIfEligible();
+      }
     } catch (e) {
       commitError = (e as Error).message;
     } finally {
@@ -267,8 +324,82 @@
     kicker="Import"
     title="Import statements"
     rightLabel={activeWorkspace?.name ?? ""}
-    byline="All Chase & Amex statements indexed under ./statements/. Hide issuers you don't want to see, pick the months to ingest, preview detected expense candidates, then commit only the rows you trust to the active workspace."
+    byline="Drop bank or credit card statements (PDF, Excel, or CSV) below — parsed 100% locally on your computer. Preview detected expenses before anything is added to your budget."
   />
+
+  {#if phase === "browse"}
+    {#if !shell.importNoticeSeen}
+      <div class="lib-privacy-card" role="note" data-testid="lib-privacy-card">
+        <span class="bk-welcome-icon" data-tone="positive" aria-hidden="true">
+          <Icon name="shield" size={17} />
+        </span>
+        <div style="flex: 1; min-width: 220px">
+          <strong>Your statements stay on this computer</strong>
+          <p>
+            Files you drop or choose here are copied into your local <code class="bk-mono">statements\</code> folder and parsed 100% offline. Nothing is uploaded, and nothing changes in your budget until you review and approve the preview.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="lib-privacy-dismiss"
+          onclick={() => dismissImportNotice()}
+        >
+          Got it
+        </button>
+      </div>
+    {/if}
+    <div
+      class="lib-dropzone"
+      class:lib-dropzone-active={dragOver}
+      class:lib-dropzone-compact={files.length > 0}
+      data-testid="lib-upload-zone"
+      role="region"
+      aria-label="Upload statement files"
+      ondragover={(e) => { e.preventDefault(); dragOver = true; }}
+      ondragleave={() => (dragOver = false)}
+      ondrop={onDropFiles}
+    >
+      <input
+        bind:this={fileInputEl}
+        type="file"
+        accept=".pdf,.xlsx,.xls,.csv"
+        multiple
+        style="display: none"
+        data-testid="lib-file-input"
+        onchange={(e) => void handleUploadFiles((e.currentTarget as HTMLInputElement).files)}
+      />
+      <div style="flex: 1; min-width: 240px">
+        <div style="font-family: var(--font-display); font-size: calc({files.length === 0 ? 18 : 14.5}px * var(--font-scale, 1)); font-weight: 500">
+          {uploadBusy ? "Uploading files…" : files.length === 0 ? "Drop bank or card statements here" : "Add more statement files"}
+        </div>
+        <div class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 2px">
+          Supports Chase PDFs, Amex Excel/CSV, and CSV exports from most US banks (Bank of America, Capital One, Citi, Wells Fargo, Discover, Apple Card). Nothing leaves your computer.
+        </div>
+      </div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap">
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm bk-btn-primary"
+          data-testid="lib-upload-btn"
+          disabled={uploadBusy}
+          onclick={() => fileInputEl?.click()}
+        >
+          Choose files…
+        </button>
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm"
+          data-testid="lib-rescan-btn"
+          disabled={filesLoading || uploadBusy}
+          onclick={() => void refreshFiles()}
+          title="Re-scan the statements folder for files you copied manually"
+        >
+          {filesLoading ? "Scanning…" : "Rescan folder"}
+        </button>
+      </div>
+    </div>
+  {/if}
 
   {#if filesError}
     <div class="bk-error-banner" role="alert" data-testid="lib-files-error">{filesError}</div>
@@ -328,7 +459,7 @@
           row{lastCommitErrors.length === 1 ? "" : "s"} could not be imported:
           <ul style="margin: 4px 0 0; padding-left: 18px">
             {#each lastCommitErrors as pe (pe.path + pe.error)}
-              <li><span class="bk-mono" style="font-size: 12px">{pe.path}</span> — {pe.error}</li>
+              <li><span class="bk-mono" style="font-size: calc(12px * var(--font-scale, 1))">{pe.path}</span> — {pe.error}</li>
             {/each}
           </ul>
         </div>
@@ -379,6 +510,49 @@
   {/if}
 
   {#if phase === "preview" && preview}
+    {#if preview.aiParseSuggestions && preview.aiParseSuggestions.length > 0}
+      <div class="lib-ai-parse-banner" role="status" data-testid="lib-ai-parse-banner">
+        <div class="lib-ai-parse-head">
+          <span class="bk-welcome-icon" data-tone="warn" aria-hidden="true">
+            <Icon name="sparkles" size={17} />
+          </span>
+          <div style="flex: 1; min-width: 240px">
+            <strong>Unsupported statement template detected — local AI parser recommended</strong>
+            <p>
+              BudgetKit tried its best-effort parser on {preview.aiParseSuggestions.length === 1 ? "this file" : `${preview.aiParseSuggestions.length} files`}, so results below may be incomplete or have flipped signs.
+              You can review the best-effort rows below or run the local AI parser (runs 100% offline on your PC).
+            </p>
+          </div>
+        </div>
+        <div class="lib-ai-parse-list">
+          {#each preview.aiParseSuggestions as sug (sug.relativePath)}
+            <div class="lib-ai-parse-row" data-testid="lib-ai-parse-row">
+              <div style="flex: 1; min-width: 200px">
+                <div style="font-weight: 600; font-size: calc(13px * var(--font-scale, 1))">
+                  {sug.fileName}
+                  <span class="bk-text-3" style="font-weight: 400; margin-left: 6px">
+                    {sug.reason === "best_effort"
+                      ? `best-effort found ${sug.extractedCount} row${sug.extractedCount === 1 ? "" : "s"}`
+                      : "0 rows extracted"}
+                  </span>
+                </div>
+                <div class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 2px">
+                  {sug.message} · Chat prompt: <code class="bk-mono">{sug.promptCommand}</code>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="bk-btn bk-btn-sm bk-btn-primary"
+                data-testid="lib-ai-parse-btn"
+                onclick={() => openChatWithPrompt(sug.promptCommand)}
+              >
+                <Icon name="sparkles" size={12} /> Try AI Parser
+              </button>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
     <LibraryPreview
       candidates={preview.candidates}
       summary={preview.summary}

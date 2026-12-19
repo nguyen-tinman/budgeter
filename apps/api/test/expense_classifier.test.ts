@@ -128,6 +128,8 @@ describe("matchCategory", () => {
 
   it("strips think blocks before matching", () => {
     expect(matchCategory("<think>hmm gas</think>Transport", names)).toBe("Transport");
+    expect(matchCategory("<ifm|think>hmm gas</ifm|think>Transport", names)).toBe("Transport");
+    expect(matchCategory("<ifm|think_faster>coffee</ifm|think_faster>Food", names)).toBe("Food");
   });
 
   it("matches a contained name, longest-first to avoid prefix collisions", () => {

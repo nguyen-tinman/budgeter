@@ -169,7 +169,13 @@ export function takeHome(input: TakeHomeInput): TakeHomeBreakdown {
     (primary.postTaxPayrollDollars ?? 0) + (spouse?.postTaxPayrollDollars ?? 0);
 
   const fed = federalTax(input).taxDollars;
-  const ca = caTax(input).taxDollars;
+  const stateMode = settings.stateTaxMode ?? "ca";
+  const ca =
+    stateMode === "none"
+      ? 0
+      : stateMode === "flat"
+        ? round2(Math.max(0, totalGross - totalPretax) * (settings.flatStateTaxRate ?? 0))
+        : caTax(input).taxDollars;
   const ficaP = ficaForIndividual(
     primary,
     settings.ssWageBaseDollars,
@@ -184,8 +190,8 @@ export function takeHome(input: TakeHomeInput): TakeHomeBreakdown {
         settings.ficaMedicareRate,
       )
     : 0;
-  const sdiP = caSdiForIndividual(primary, settings.caSdiRate);
-  const sdiS = spouse ? caSdiForIndividual(spouse, settings.caSdiRate) : 0;
+  const sdiP = stateMode === "ca" ? caSdiForIndividual(primary, settings.caSdiRate) : 0;
+  const sdiS = stateMode === "ca" && spouse ? caSdiForIndividual(spouse, settings.caSdiRate) : 0;
 
   const fica = ficaP + ficaS;
   const sdi = sdiP + sdiS;

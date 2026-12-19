@@ -111,30 +111,37 @@ export function pickAsset(
     new RegExp(`\\b${osTag}\\b.*\\b${archTag}\\b|\\b${archTag}\\b.*\\b${osTag}\\b`, "i").test(name);
 
   const isZipOrTar = (name: string): boolean => /\.(zip|tar\.gz|tar\.xz)$/i.test(name);
+  // Skip standalone CUDA runtime companion archives (cudart-llama-*) so CUDA
+  // selection always picks the actual llama.cpp binary archive.
+  const isLlamaArchive = (name: string): boolean => isZipOrTar(name) && !/^cudart-/i.test(name);
 
   if (hasCuda) {
     const cudaPick = assets.find(
-      (a) => isZipOrTar(a.name) && matchesOsArch(a.name) && /cuda|cu1\d/i.test(a.name),
+      (a) => isLlamaArchive(a.name) && matchesOsArch(a.name) && /cuda|cu1\d/i.test(a.name),
     );
     if (cudaPick) return cudaPick;
   }
 
   if (preferVulkan) {
     const vulkanPick = assets.find(
-      (a) => isZipOrTar(a.name) && matchesOsArch(a.name) && /vulkan/i.test(a.name),
+      (a) => isLlamaArchive(a.name) && matchesOsArch(a.name) && /vulkan/i.test(a.name),
     );
     if (vulkanPick) return vulkanPick;
   }
 
   const cpuPick = assets.find(
-    (a) => isZipOrTar(a.name) && matchesOsArch(a.name) && !/cuda|hip|sycl|vulkan/i.test(a.name),
+    (a) => isLlamaArchive(a.name) && matchesOsArch(a.name) && !/cuda|hip|sycl|vulkan/i.test(a.name),
   );
   if (cpuPick) return cpuPick;
 
-  return assets.find((a) => isZipOrTar(a.name) && new RegExp(osTag, "i").test(a.name)) ?? null;
+  return assets.find((a) => isLlamaArchive(a.name) && new RegExp(osTag, "i").test(a.name)) ?? null;
 }
 
-const DEFAULT_RELEASES_URL = "https://api.github.com/repos/ggerganov/llama.cpp/releases/latest";
+// Query the releases list instead of /releases/latest: since llama.cpp moved to
+// semantic version tags (v1.2.0+), /releases/latest points at source-only
+// tags with no binary archives, while prebuilt binaries ship on b<N> prerelease
+// tags. We pick the newest non-draft release that carries a matching asset.
+const DEFAULT_RELEASES_URL = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20";
 
 /**
  * Extract a .zip into `destDir`. Cross-platform: shells out to `tar -xf`,
@@ -243,11 +250,26 @@ export async function updateLlama(opts: UpdateOptions = {}): Promise<UpdateResul
   if (!res.ok) {
     throw new Error(`GitHub releases fetch failed: ${res.status} ${res.statusText}`);
   }
-  const release = (await res.json()) as Release;
-  const asset = pickAsset(release.assets, platform, arch, hasCuda, preferVulkan);
-  if (!asset) {
+  const payload = (await res.json()) as (Release & { draft?: boolean }) | Array<Release & { draft?: boolean }>;
+  const candidates = Array.isArray(payload) ? payload : [payload];
+  let release: Release | null = null;
+  let asset: ReleaseAsset | null = null;
+  for (const rel of candidates) {
+    if (rel.draft) continue;
+    const picked = pickAsset(rel.assets ?? [], platform, arch, hasCuda, preferVulkan);
+    if (picked) {
+      release = rel;
+      asset = picked;
+      break;
+    }
+  }
+  if (!release || !asset) {
+    const summary = candidates
+      .slice(0, 3)
+      .map((r) => `${r.tag_name}: [${(r.assets ?? []).map((a) => a.name).join(", ")}]`)
+      .join("; ");
     throw new Error(
-      `No suitable llama.cpp asset for platform=${platform} arch=${arch} hasCuda=${hasCuda}. Available: ${release.assets.map((a) => a.name).join(", ")}`,
+      `No suitable llama.cpp asset for platform=${platform} arch=${arch} hasCuda=${hasCuda}. Checked: ${summary}`,
     );
   }
 

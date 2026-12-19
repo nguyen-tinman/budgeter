@@ -10,6 +10,8 @@
     type SavingsAccountType,
     type EmployerMatchKind,
     type TaxTreatment,
+    type StateTaxMode,
+    type WorkspaceTaxSettings,
   } from "$lib/api.js";
   import { round2 } from "@budgetkit/core/money";
   import { workspaceState } from "$lib/workspace.svelte.js";
@@ -21,6 +23,9 @@
     parseDollars,
     categoryById,
     CATEGORIES,
+    FREQUENCY_LABELS,
+    SAVINGS_TYPE_LABELS,
+    INCOME_STATUS_LABELS,
     type Frequency,
   } from "$lib/helpers.js";
 
@@ -32,7 +37,13 @@
   import CellEdit from "$lib/components/CellEdit.svelte";
   import Icon from "$lib/components/Icon.svelte";
   import FootnoteRef from "$lib/components/FootnoteRef.svelte";
-  import { setModal, onInvalidate, invalidateResources, type ResourceName } from "$lib/appShellState.svelte.js";
+  import {
+    setModal,
+    onInvalidate,
+    invalidateResources,
+    triggerBackupReminderIfEligible,
+    type ResourceName,
+  } from "$lib/appShellState.svelte.js";
 
   function openFootnote(topic: string) {
     setModal(`help-${topic}`);
@@ -123,6 +134,26 @@
   let expensesError = $state<string | null>(null);
   let savingsError = $state<string | null>(null);
 
+  // Per-workspace tax filing status & state tax controls
+  let taxSettings = $state<WorkspaceTaxSettings | null>(null);
+  let flatRateDraft = $state("5");
+  let taxSaving = $state(false);
+  let taxNotice = $state<string | null>(null);
+
+  // Non-blocking status toast (e.g. auto-showing a newly added one-time expense
+  // or offering one-click Undo after deleting a row).
+  let statusToast = $state<{
+    message: string;
+    undoLabel?: string;
+    onUndo?: () => Promise<void>;
+  } | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  function showToast(message: string, opts?: { undoLabel?: string; onUndo?: () => Promise<void> }): void {
+    statusToast = { message, ...opts };
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { statusToast = null; }, 8000);
+  }
+
   // Workspace-switch race guard. Every full reload (`reloadAll`) bumps
   // `wsGen`; each per-resource refresher captures the current `wsGen` at
   // call time and discards its response if the counter has moved on by the
@@ -189,6 +220,40 @@
     }
   }
 
+  async function refreshTaxSettings(workspaceId: number, gen: number = wsGen): Promise<void> {
+    try {
+      const r = await api.getTaxSettings(workspaceId);
+      if (gen !== wsGen) return;
+      taxSettings = r;
+      flatRateDraft = String(round2((r.flatStateTaxRate ?? 0) * 100));
+    } catch {
+      if (gen !== wsGen) return;
+      taxSettings = null;
+    }
+  }
+
+  async function saveTaxSettings(patch: {
+    filing?: "single" | "mfj";
+    stateTaxMode?: StateTaxMode;
+    flatStateTaxRate?: number;
+  }): Promise<void> {
+    if (!ws.activeId || taxSaving) return;
+    taxSaving = true;
+    taxNotice = null;
+    actionError = null;
+    try {
+      await api.updateTaxSettings({ workspaceId: ws.activeId, ...patch });
+      await refreshTaxSettings(ws.activeId);
+      invalidateResources(["takeHome", "retirement"]);
+      taxNotice = "Tax settings saved.";
+      setTimeout(() => { taxNotice = null; }, 2500);
+    } catch (e) {
+      actionError = (e as Error).message;
+    } finally {
+      taxSaving = false;
+    }
+  }
+
   // Workspace-switch path: bump the generation once, fire every refresher
   // under it in parallel. Stale resolutions from a previous workspace's
   // fetches are discarded inside each refresher via the gen check.
@@ -198,11 +263,39 @@
       refreshIncomes(workspaceId, gen),
       refreshExpenses(workspaceId, gen),
       refreshSavings(workspaceId, gen),
+      refreshTaxSettings(workspaceId, gen),
     ]);
     // Flip the initial-load gate only after the FIRST successful workspace
     // load so subsequent refreshes don't re-trigger the skeleton swap.
     if (gen === wsGen && loading) loading = false;
   }
+
+  // If the user jumped here from a Dashboard/Planning field guide (e.g.
+  // /budget#incomes), scroll to the matching section, flash it, and focus the
+  // first input once loading completes.
+  let hashHandled = false;
+  $effect(() => {
+    if (loading || hashHandled || typeof window === "undefined") return;
+    const h = window.location.hash.replace(/^#/, "");
+    const inputMap: Record<string, string> = {
+      incomes: "new-income-label",
+      expenses: "new-expense-label",
+      savings: "new-savings-label",
+    };
+    if (!inputMap[h]) return;
+    hashHandled = true;
+    setTimeout(() => {
+      const sec = document.getElementById(h);
+      if (sec) {
+        sec.scrollIntoView({ behavior: "smooth", block: "start" });
+        sec.classList.remove("bk-section-flash");
+        void sec.offsetWidth;
+        sec.classList.add("bk-section-flash");
+      }
+      const el = document.querySelector(`[data-testid="${inputMap[h]}"]`) as HTMLElement | null;
+      el?.focus({ preventScroll: true });
+    }, 60);
+  });
 
   // Backwards-compatible alias — action handlers below call `reload(id)`
   // after every CRUD op. Funnel through the per-resource refreshers so
@@ -371,15 +464,38 @@
       newIncLabel = ""; newIncDollars = ""; newIncStatus = "taxed"; newIncRole = "primary";
       await reload(ws.activeId);
       invalidateResources(["incomes", "takeHome", "retirement"]);
+      if (incomes.length > 0 && expenses.length > 0) {
+        triggerBackupReminderIfEligible();
+      }
     } catch (e) { actionError = (e as Error).message; }
   }
 
   async function deleteIncome(id: number): Promise<void> {
     if (!ws.activeId) return;
+    const removed = incomes.find((x) => x.id === id);
+    const activeWs = ws.activeId;
     try {
       await api.deleteIncome(id);
-      await reload(ws.activeId);
+      await reload(activeWs);
       invalidateResources(["incomes", "takeHome", "retirement"]);
+      if (removed) {
+        showToast(`Deleted income "${removed.label}".`, {
+          undoLabel: "Undo",
+          onUndo: async () => {
+            await api.addIncome({
+              workspaceId: activeWs,
+              label: removed.label,
+              grossAnnualDollars: removed.grossAnnualDollars,
+              taxStatus: removed.taxStatus,
+              isFederalIncomeTax: removed.isFederalIncomeTax,
+              filingRole: removed.filingRole,
+            });
+            statusToast = null;
+            await reload(activeWs);
+            invalidateResources(["incomes", "takeHome", "retirement"]);
+          },
+        });
+      }
     } catch (e) { actionError = (e as Error).message; }
   }
 
@@ -418,19 +534,49 @@
       };
       if (newExpCat) payload.categoryId = Number(newExpCat);
       if (newExpFreq === "one_time" && newExpSpendDate) payload.spendDate = newExpSpendDate;
+      const addedOneTime = newExpFreq === "one_time";
+      const addedLabel = newExpLabel.trim();
       await api.addExpense(payload);
       newExpLabel = ""; newExpDollars = ""; newExpCat = ""; newExpSpendDate = "";
+      if (addedOneTime && hideOneTime) {
+        hideOneTime = false;
+        showToast(`Added one-time expense "${addedLabel}" and revealed one-time items so you can see it.`);
+      }
       await reload(ws.activeId);
       invalidateResources(["expenses"]);
+      if (incomes.length > 0 && expenses.length > 0) {
+        triggerBackupReminderIfEligible();
+      }
     } catch (e) { actionError = (e as Error).message; }
   }
 
   async function deleteExpense(id: number): Promise<void> {
     if (!ws.activeId) return;
+    const removed = expenses.find((x) => x.id === id);
+    const activeWs = ws.activeId;
     try {
       await api.deleteExpense(id);
-      await reload(ws.activeId);
+      await reload(activeWs);
       invalidateResources(["expenses"]);
+      if (removed) {
+        showToast(`Deleted expense "${removed.label}".`, {
+          undoLabel: "Undo",
+          onUndo: async () => {
+            const p: Parameters<typeof api.addExpense>[0] = {
+              workspaceId: activeWs,
+              label: removed.label,
+              amountDollars: removed.amountDollars,
+              frequency: removed.frequency,
+            };
+            if (removed.categoryId !== null) p.categoryId = removed.categoryId;
+            if (removed.spendDate) p.spendDate = removed.spendDate;
+            await api.addExpense(p);
+            statusToast = null;
+            await reload(activeWs);
+            invalidateResources(["expenses"]);
+          },
+        });
+      }
     } catch (e) { actionError = (e as Error).message; }
   }
 
@@ -498,10 +644,35 @@
 
   async function deleteSavings(id: number): Promise<void> {
     if (!ws.activeId) return;
+    const removed = savings.find((x) => x.id === id);
+    const activeWs = ws.activeId;
     try {
       await api.deleteSavings(id);
-      await reload(ws.activeId);
+      await reload(activeWs);
       invalidateResources(["savings", "takeHome", "retirement"]);
+      if (removed) {
+        showToast(`Deleted account "${removed.label}".`, {
+          undoLabel: "Undo",
+          onUndo: async () => {
+            await api.addSavings({
+              workspaceId: activeWs,
+              label: removed.label,
+              currentBalanceDollars: removed.currentBalanceDollars,
+              targetBalanceDollars: removed.targetBalanceDollars,
+              monthlyContributionDollars: removed.monthlyContributionDollars,
+              accountType: removed.accountType,
+              contributionPctOfSalary: removed.contributionPctOfSalary,
+              employerMatchKind: removed.employerMatchKind,
+              employerMatchValue: removed.employerMatchValue,
+              taxTreatment: removed.taxTreatment,
+              filingRole: removed.filingRole,
+            });
+            statusToast = null;
+            await reload(activeWs);
+            invalidateResources(["savings", "takeHome", "retirement"]);
+          },
+        });
+      }
     } catch (e) { actionError = (e as Error).message; }
   }
 
@@ -549,6 +720,25 @@
   }
 
   const wsName = $derived(ws.list.find((w) => w.id === ws.activeId)?.name ?? "—");
+  const needIncLabel = $derived(!newIncLabel.trim() && (incomes.length === 0 || !!newIncDollars.trim()));
+  const needIncAmount = $derived(!newIncDollars.trim() && (incomes.length === 0 || !!newIncLabel.trim()));
+  const needExpLabel = $derived(!newExpLabel.trim() && (expenses.length === 0 || !!newExpDollars.trim()));
+  const needExpAmount = $derived(!newExpDollars.trim() && (expenses.length === 0 || !!newExpLabel.trim()));
+  const recExpCat = $derived(!newExpCat && (expenses.length === 0 || !!newExpLabel.trim()));
+  const recExpDate = $derived(newExpFreq === "one_time" && !newExpSpendDate);
+  const recSavLabel = $derived(!newSavLabel.trim() && savings.length === 0);
+  const recSavBalance = $derived(!newSavBalance.trim() && (savings.length === 0 || !!newSavLabel.trim()));
+  const recSavMonthly = $derived(!newSavMonthly.trim() && (savings.length === 0 || !!newSavLabel.trim()));
+  const recSavPct = $derived(
+    (newSavType === "traditional_401k" || newSavType === "roth_401k") &&
+      !newSavPct.trim() &&
+      !newSavMonthly.trim(),
+  );
+  const anyBudgetNeeded = $derived(incomes.length === 0 || expenses.length === 0);
+  const anyBudgetRecommended = $derived(
+    savings.length === 0 ||
+      expenses.some((e) => e.categoryId === null || (e.frequency === "one_time" && !e.spendDate)),
+  );
   const hasActiveFilters = $derived(
     expenseSearch.trim() !== "" ||
       expenseCategoryFilter !== null ||
@@ -599,15 +789,105 @@
       <span><strong>Couldn't refresh savings.</strong>{savingsError}</span>
     </div>
   {/if}
+  {#if statusToast}
+    <div
+      class="bk-progress-banner"
+      style="display: flex; align-items: center; gap: 12px; margin-bottom: 14px"
+      role="status"
+      data-testid="budget-toast"
+    >
+      <span style="flex: 1">{statusToast.message}</span>
+      {#if statusToast.onUndo}
+        <button
+          type="button"
+          class="bk-btn bk-btn-sm bk-btn-primary"
+          data-testid="budget-toast-undo"
+          onclick={() => void statusToast?.onUndo?.()}
+        >{statusToast.undoLabel ?? "Undo"}</button>
+      {/if}
+      <button type="button" class="bk-btn bk-btn-sm bk-btn-ghost" onclick={() => (statusToast = null)}>Dismiss</button>
+    </div>
+  {/if}
 
   {#if loading}
     <p class="bk-text" data-testid="loading">Loading…</p>
   {:else}
+    {#if anyBudgetNeeded || anyBudgetRecommended}
+      <div class="bk-field-legend" data-testid="budget-field-legend" role="note">
+        <span class="bk-legend-item"><span class="bk-legend-swatch needed"></span><strong>Red</strong> = required to fill in</span>
+        <span class="bk-legend-item"><span class="bk-legend-swatch recommended"></span><strong>Yellow</strong> = recommended to fill in</span>
+        <span class="bk-text-3" style="margin-left: auto">Click any notice row or tag for step-by-step help.</span>
+      </div>
+    {/if}
     <EdSection
+      id="incomes"
       num={1}
       title="Incomes"
-      deck="Gross annual figures, tax disposition, and filing role. Pretax buckets shrink the federal base before tax is computed."
+      deck="Yearly pre-tax pay, tax type, and filing status. Most normal paychecks use Regular paycheck (W-2)."
     >
+      {#if taxSettings}
+        <div
+          class="bk-toolbar"
+          data-testid="tax-settings-bar"
+          style="margin-bottom: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); flex-wrap: wrap; align-items: center"
+        >
+          <span class="bk-eyebrow" style="margin-right: 4px">Tax settings</span>
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: calc(12px * var(--font-scale, 1)); color: var(--text-2)">
+            Filing status
+            <select
+              class="bk-select"
+              style="height: 28px"
+              data-testid="tax-filing-mode"
+              disabled={taxSaving}
+              value={taxSettings.filing}
+              onchange={(e) => void saveTaxSettings({ filing: (e.currentTarget as HTMLSelectElement).value as "single" | "mfj" })}
+            >
+              <option value="single">Single</option>
+              <option value="mfj">Married filing jointly</option>
+            </select>
+          </label>
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: calc(12px * var(--font-scale, 1)); color: var(--text-2)">
+            State tax
+            <select
+              class="bk-select"
+              style="height: 28px"
+              data-testid="tax-state-mode"
+              disabled={taxSaving}
+              value={taxSettings.stateTaxMode ?? "ca"}
+              onchange={(e) => {
+                const mode = (e.currentTarget as HTMLSelectElement).value as StateTaxMode;
+                const flat = mode === "flat" ? Math.max(0, Math.min(1, (Number(flatRateDraft) || 5) / 100)) : undefined;
+                void saveTaxSettings(flat !== undefined ? { stateTaxMode: mode, flatStateTaxRate: flat } : { stateTaxMode: mode });
+              }}
+            >
+              <option value="ca">California (brackets + SDI)</option>
+              <option value="none">No state income tax (0%)</option>
+              <option value="flat">Other state (flat %)</option>
+            </select>
+          </label>
+          {#if (taxSettings.stateTaxMode ?? "ca") === "flat"}
+            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: calc(12px * var(--font-scale, 1)); color: var(--text-2)">
+              Rate (%)
+              <input
+                class="bk-input"
+                style="width: 66px; height: 28px; text-align: right"
+                data-testid="tax-flat-rate"
+                bind:value={flatRateDraft}
+                onchange={() => {
+                  const n = Number(flatRateDraft.replace(/%/g, "").trim());
+                  if (Number.isFinite(n) && n >= 0 && n <= 30) {
+                    void saveTaxSettings({ stateTaxMode: "flat", flatStateTaxRate: round2(n) / 100 });
+                  }
+                }}
+                aria-label="Flat state tax percentage"
+              />
+            </label>
+          {/if}
+          {#if taxNotice}
+            <span class="bk-text-3" style="color: var(--positive); font-size: calc(12px * var(--font-scale, 1))">{taxNotice}</span>
+          {/if}
+        </div>
+      {/if}
       <table class="bk-table" data-testid="incomes-table">
         <thead>
           <tr><th>Label</th><th>Role</th><th>Status</th><th class="bk-cell-num">Gross / year</th><th></th></tr>
@@ -649,10 +929,10 @@
                   }}
                   aria-label={`Tax status for ${inc.label}`}
                 >
-                  <option value="taxed">taxed (W-2)</option>
-                  <option value="pretax">pretax</option>
-                  <option value="posttax">posttax</option>
-                  <option value="untaxable">untaxable</option>
+                  <option value="taxed">{INCOME_STATUS_LABELS.taxed}</option>
+                  <option value="pretax">{INCOME_STATUS_LABELS.pretax}</option>
+                  <option value="posttax">{INCOME_STATUS_LABELS.posttax}</option>
+                  <option value="untaxable">{INCOME_STATUS_LABELS.untaxable}</option>
                 </select>
               </td>
               <td class="bk-cell-num">
@@ -679,7 +959,18 @@
             </tr>
           {/each}
           {#if incomes.length === 0}
-            <tr><td colspan="5" style="padding: 24px; text-align: center; color: var(--text-3); font-style: italic">No incomes yet — add one below.</td></tr>
+            <tr
+              class="bk-guide-row needed"
+              role="button"
+              tabindex="0"
+              onclick={() => setModal("guide-incomes")}
+              onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setModal("guide-incomes"); } }}
+            >
+              <td colspan="5" style="padding: 20px; text-align: center; color: var(--negative); font-style: italic">
+                Required: add at least one income below so BudgetKit can calculate take-home &amp; taxes.
+                <span class="bk-guide-hint needed" style="margin-left: 8px; font-style: normal">How to fill →</span>
+              </td>
+            </tr>
           {/if}
         </tbody>
         <tfoot>
@@ -687,6 +978,7 @@
             <td>
               <input
                 class="bk-input"
+                class:bk-needed={needIncLabel}
                 data-testid="new-income-label"
                 bind:value={newIncLabel}
                 placeholder="Salary — Acme"
@@ -722,6 +1014,7 @@
             <td>
               <input
                 class="bk-input"
+                class:bk-needed={needIncAmount}
                 data-testid="new-income-amount"
                 bind:value={newIncDollars}
                 placeholder="120000"
@@ -755,6 +1048,7 @@
     </PullQuote>
 
     <EdSection
+      id="expenses"
       num={2}
       title="Expenses"
       deck={`${filteredExpenses.length} of ${expenses.length} lines shown · ${formatDollarsWhole(filteredMonthly)} per month (frequency-converted)`}
@@ -854,7 +1148,7 @@
         >
           <option value="">All frequencies</option>
           {#each (["weekly", "biweekly", "monthly", "quarterly", "annually", "one_time"] as Frequency[]) as f (f)}
-            <option value={f}>{f}</option>
+            <option value={f}>{FREQUENCY_LABELS[f]}</option>
           {/each}
         </select>
         <div class="bk-filter-group" aria-label="Filter by date added">
@@ -982,6 +1276,7 @@
               <td>
                 <select
                   class="bk-select"
+                  class:bk-recommended={exp.categoryId === null}
                   style="height: 26px"
                   value={exp.categoryId ?? ""}
                   onchange={(e) => {
@@ -1009,7 +1304,7 @@
                   aria-label={`Frequency for ${exp.label}`}
                 >
                   {#each (["weekly", "biweekly", "monthly", "quarterly", "annually", "one_time"] as Frequency[]) as f (f)}
-                    <option value={f}>{f}</option>
+                    <option value={f}>{FREQUENCY_LABELS[f]}</option>
                   {/each}
                 </select>
               </td>
@@ -1030,6 +1325,7 @@
                   <input
                     type="date"
                     class="bk-input"
+                    class:bk-recommended={!exp.spendDate}
                     style="height: 26px; padding: 0 4px"
                     value={exp.spendDate ?? ""}
                     aria-label={`Spend date for ${exp.label}`}
@@ -1090,11 +1386,20 @@
             {/each}
           {/if}
           {#if filteredExpenses.length === 0}
-            <tr>
-              <td colspan="7" style="padding: 32px; text-align: center; color: var(--text-3); font-style: italic">
-                {expenses.length === 0
-                  ? "Nothing here yet. Add a line below."
-                  : "No lines match these filters."}
+            <tr
+              class={expenses.length === 0 ? "bk-guide-row needed" : ""}
+              role={expenses.length === 0 ? "button" : undefined}
+              tabindex={expenses.length === 0 ? 0 : undefined}
+              onclick={() => { if (expenses.length === 0) setModal("guide-expenses"); }}
+              onkeydown={(e) => { if (expenses.length === 0 && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setModal("guide-expenses"); } }}
+            >
+              <td colspan="7" style="padding: 24px; text-align: center; color: {expenses.length === 0 ? 'var(--negative)' : 'var(--text-3)'}; font-style: italic">
+                {#if expenses.length === 0}
+                  Required: add at least one expense below (or import statements) to see your monthly budget.
+                  <span class="bk-guide-hint needed" style="margin-left: 8px; font-style: normal">How to fill →</span>
+                {:else}
+                  No lines match these filters.
+                {/if}
               </td>
             </tr>
           {/if}
@@ -1104,6 +1409,7 @@
             <td>
               <input
                 class="bk-input"
+                class:bk-needed={needExpLabel}
                 data-testid="new-expense-label"
                 bind:value={newExpLabel}
                 placeholder="Rent, Spotify, …"
@@ -1111,7 +1417,7 @@
               />
             </td>
             <td>
-              <select class="bk-select" bind:value={newExpCat} aria-label="New expense category" style="height: 30px">
+              <select class="bk-select" class:bk-recommended={recExpCat} bind:value={newExpCat} aria-label="New expense category" style="height: 30px">
                 <option value="">—</option>
                 {#each CATEGORIES as c (c.id)}
                   <option value={c.id}>{c.name}</option>
@@ -1135,6 +1441,7 @@
             <td>
               <input
                 class="bk-input"
+                class:bk-needed={needExpAmount}
                 data-testid="new-expense-amount"
                 bind:value={newExpDollars}
                 placeholder="1850"
@@ -1147,6 +1454,7 @@
                 <input
                   type="date"
                   class="bk-input"
+                  class:bk-recommended={recExpDate}
                   data-testid="new-expense-date"
                   bind:value={newExpSpendDate}
                   aria-label="New one-time expense date"
@@ -1174,7 +1482,7 @@
       deck={`${annualFees.length} annual-cadence charge${annualFees.length === 1 ? "" : "s"} totaling ${formatDollarsWhole(totalAnnualFees)} per year — each pro-rated to monthly below.`}
     >
       {#if annualFees.length === 0}
-        <p class="bk-text">No annual-cadence lines yet. They'll surface here once you mark a line as annually-recurring (or once statement import seeds them in M11).</p>
+        <p class="bk-text">No annual-cadence lines yet. Mark a line as annually-recurring (or import statements containing annual fees) to see it here.</p>
       {:else}
         <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px">
           {#each annualFees as f (f.id)}
@@ -1184,9 +1492,9 @@
                 {#if cat}<span class="bk-cat-dot" style:background={cat.color}></span>{/if}
                 {cat?.name ?? "Uncategorized"}
               </div>
-              <div style="font-family: var(--font-display); font-size: 17px; font-weight: 500">{f.label}</div>
-              <div class="bk-num" style="font-size: 22px; font-weight: 600; letter-spacing: -0.02em">{formatDollars(f.amountDollars)}</div>
-              <div class="bk-text-3" style="font-size: 11px">
+              <div style="font-family: var(--font-display); font-size: calc(17px * var(--font-scale, 1)); font-weight: 500">{f.label}</div>
+              <div class="bk-num" style="font-size: calc(22px * var(--font-scale, 1)); font-weight: 600; letter-spacing: -0.02em">{formatDollars(f.amountDollars)}</div>
+              <div class="bk-text-3" style="font-size: calc(11px * var(--font-scale, 1))">
                 = {formatDollars(round2(f.amountDollars / 12))} / month pro-rated<FootnoteRef topic="pro-rated" n={FN["pro-rated"]} onopen={openFootnote} />
               </div>
             </div>
@@ -1196,6 +1504,7 @@
     </EdSection>
 
     <EdSection
+      id="savings"
       num={4}
       title="Savings & investments"
       deck="HYSA, brokerage, 401k, Roth IRA, HSA — anything where money accumulates instead of leaves."
@@ -1235,11 +1544,11 @@
             {@const usingPct = s.contributionPctOfSalary !== null && s.contributionPctOfSalary !== 0}
             {@const effMonthly = effectiveMonthlyDollars(s)}
             <tr data-testid={`savings-row-${s.id}`}>
-              <td style="font-family: var(--font-display); font-size: 15px">
+              <td style="font-family: var(--font-display); font-size: calc(15px * var(--font-scale, 1))">
                 {s.label}
                 <select
                   class="bk-select"
-                  style="height: 22px; margin-top: 4px; font-size: 11px; display: block"
+                  style="height: 22px; margin-top: 4px; font-size: calc(11px * var(--font-scale, 1)); display: block"
                   value={s.filingRole}
                   data-testid={`savings-role-${s.id}`}
                   onchange={(e) => {
@@ -1254,10 +1563,10 @@
                 </select>
               </td>
               <td>
-                <Badge>{s.accountType.replace(/_/g, " ")}</Badge>
+                <Badge>{SAVINGS_TYPE_LABELS[s.accountType] ?? s.accountType.replace(/_/g, " ")}</Badge>
                 <select
                   class="bk-select"
-                  style="height: 22px; margin-top: 4px; font-size: 11px; display: block"
+                  style="height: 22px; margin-top: 4px; font-size: calc(11px * var(--font-scale, 1)); display: block"
                   value={resolveTreatment(s)}
                   data-testid={`savings-treatment-${s.id}`}
                   onchange={(e) => void updateSavings(s.id, { taxTreatment: (e.currentTarget as HTMLSelectElement).value as TaxTreatment })}
@@ -1397,7 +1706,18 @@
             </tr>
           {/each}
           {#if savings.length === 0}
-            <tr><td colspan="9" style="padding: 24px; text-align: center; color: var(--text-3); font-style: italic">No savings accounts yet — add one below.</td></tr>
+            <tr
+              class="bk-guide-row recommended"
+              role="button"
+              tabindex="0"
+              onclick={() => setModal("guide-savings")}
+              onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setModal("guide-savings"); } }}
+            >
+              <td colspan="9" style="padding: 20px; text-align: center; color: var(--warning); font-style: italic">
+                Recommended: add savings or retirement accounts below to track net worth and retirement projections.
+                <span class="bk-guide-hint recommended" style="margin-left: 8px; font-style: normal">How to fill →</span>
+              </td>
+            </tr>
           {/if}
         </tbody>
         <tfoot>
@@ -1405,6 +1725,7 @@
             <td>
               <input
                 class="bk-input"
+                class:bk-recommended={recSavLabel}
                 data-testid="new-savings-label"
                 bind:value={newSavLabel}
                 placeholder="Emergency HYSA"
@@ -1419,20 +1740,20 @@
                 aria-label="New savings type"
                 style="height: 30px"
               >
-                <option value="hysa">hysa</option>
-                <option value="brokerage">brokerage</option>
-                <option value="roth_ira">roth_ira</option>
-                <option value="traditional_401k">traditional_401k</option>
-                <option value="roth_401k">roth_401k</option>
-                <option value="hsa">hsa</option>
-                <option value="other">other</option>
+                <option value="hysa">{SAVINGS_TYPE_LABELS.hysa}</option>
+                <option value="brokerage">{SAVINGS_TYPE_LABELS.brokerage}</option>
+                <option value="roth_ira">{SAVINGS_TYPE_LABELS.roth_ira}</option>
+                <option value="traditional_401k">{SAVINGS_TYPE_LABELS.traditional_401k}</option>
+                <option value="roth_401k">{SAVINGS_TYPE_LABELS.roth_401k}</option>
+                <option value="hsa">{SAVINGS_TYPE_LABELS.hsa}</option>
+                <option value="other">{SAVINGS_TYPE_LABELS.other}</option>
               </select>
               <select
                 class="bk-select"
                 data-testid="new-savings-role"
                 bind:value={newSavRole}
                 aria-label="New savings owner"
-                style="height: 22px; margin-top: 4px; font-size: 11px; display: block"
+                style="height: 22px; margin-top: 4px; font-size: calc(11px * var(--font-scale, 1)); display: block"
               >
                 <option value="primary">primary</option>
                 <option value="spouse">spouse</option>
@@ -1441,6 +1762,7 @@
             <td>
               <input
                 class="bk-input"
+                class:bk-recommended={recSavBalance}
                 data-testid="new-savings-balance"
                 bind:value={newSavBalance}
                 placeholder="$10000"
@@ -1451,6 +1773,7 @@
             <td>
               <input
                 class="bk-input"
+                class:bk-recommended={recSavMonthly}
                 data-testid="new-savings-monthly"
                 bind:value={newSavMonthly}
                 placeholder="$500"
@@ -1461,6 +1784,7 @@
             <td>
               <input
                 class="bk-input"
+                class:bk-recommended={recSavPct}
                 data-testid="new-savings-pct"
                 bind:value={newSavPct}
                 placeholder="15"

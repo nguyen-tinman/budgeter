@@ -23,9 +23,9 @@
   let open = $state(false);
   let wrapEl: HTMLDivElement | null = $state(null);
 
-  // Row id currently being renamed inline, plus its pending value + any
-  // server error. null = not editing.
+  // Row id currently being renamed or cloned inline, plus its draft + error.
   let renamingId = $state<number | null>(null);
+  let cloningId = $state<number | null>(null);
   let renameDraft = $state("");
   let renameError = $state<string | null>(null);
   let renameBusy = $state(false);
@@ -38,6 +38,7 @@
       if (wrapEl && !wrapEl.contains(e.target as Node)) {
         open = false;
         renamingId = null;
+        cloningId = null;
         renameError = null;
       }
     }
@@ -46,8 +47,18 @@
   });
 
   async function startRename(w: Workspace): Promise<void> {
+    cloningId = null;
     renamingId = w.id;
     renameDraft = w.name;
+    renameError = null;
+    await tick();
+    renameInputEl?.select();
+  }
+
+  async function startClone(w: Workspace): Promise<void> {
+    renamingId = null;
+    cloningId = w.id;
+    renameDraft = `Copy of ${w.name}`;
     renameError = null;
     await tick();
     renameInputEl?.select();
@@ -70,28 +81,27 @@
     }
   }
 
-  function cancelRename(): void {
-    renamingId = null;
-    renameError = null;
-  }
-
-  async function handleClone(w: Workspace): Promise<void> {
+  async function commitClone(w: Workspace): Promise<void> {
     if (!onclone) return;
-    // Browser prompt is the lightest UX here — a full modal would be more
-    // polish than the picker pop deserves. Suggest a "Copy of …" default.
-    const suggestion = `Copy of ${w.name}`;
-    const name = window.prompt(`Clone "${w.name}" to a new scenario named:`, suggestion);
-    if (name === null) return;
-    const trimmed = name.trim();
-    if (trimmed.length === 0) return;
+    const next = renameDraft.trim();
+    if (next.length === 0) { renameError = "Name cannot be empty"; return; }
+    renameBusy = true;
+    renameError = null;
     try {
-      await onclone(w.id, trimmed);
+      await onclone(w.id, next);
+      cloningId = null;
       open = false;
     } catch (e) {
-      // Surface the error via alert — the picker has nowhere natural to
-      // display it inline once it closes.
-      window.alert(`Clone failed: ${(e as Error).message ?? String(e)}`);
+      renameError = (e as Error).message ?? String(e);
+    } finally {
+      renameBusy = false;
     }
+  }
+
+  function cancelEdit(): void {
+    renamingId = null;
+    cloningId = null;
+    renameError = null;
   }
 </script>
 
@@ -114,38 +124,43 @@
       <div class="bk-eyebrow" style="padding: 6px 8px">Workspaces</div>
       {#each workspaces as w (w.id)}
         <div class="bk-ws-pop-row" data-testid={`ws-pop-row-${w.id}`}>
-          {#if renamingId === w.id && onrename}
+          {#if (renamingId === w.id && onrename) || (cloningId === w.id && onclone)}
             <input
               bind:this={renameInputEl}
               bind:value={renameDraft}
               class="bk-input"
               style="flex: 1; min-width: 0; padding: 6px 8px"
-              data-testid={`ws-rename-input-${w.id}`}
+              data-testid={cloningId === w.id ? `ws-clone-input-${w.id}` : `ws-rename-input-${w.id}`}
               disabled={renameBusy}
-              aria-label={`New name for ${w.name}`}
+              aria-label={cloningId === w.id ? `New scenario name cloned from ${w.name}` : `New name for ${w.name}`}
               onkeydown={(e) => {
-                if (e.key === "Enter") { e.preventDefault(); void commitRename(w); }
-                else if (e.key === "Escape") { e.preventDefault(); cancelRename(); }
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void (cloningId === w.id ? commitClone(w) : commitRename(w));
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelEdit();
+                }
               }}
             />
             <button
               type="button"
               class="bk-iconbtn"
-              aria-label="Save rename"
-              title="Save"
-              data-testid={`ws-rename-save-${w.id}`}
+              aria-label={cloningId === w.id ? "Create clone" : "Save rename"}
+              title={cloningId === w.id ? "Clone" : "Save"}
+              data-testid={cloningId === w.id ? `ws-clone-save-${w.id}` : `ws-rename-save-${w.id}`}
               disabled={renameBusy}
-              onclick={() => void commitRename(w)}
+              onclick={() => void (cloningId === w.id ? commitClone(w) : commitRename(w))}
             >
               <Icon name="check" size={14} />
             </button>
             <button
               type="button"
               class="bk-iconbtn"
-              aria-label="Cancel rename"
+              aria-label="Cancel"
               title="Cancel"
               disabled={renameBusy}
-              onclick={cancelRename}
+              onclick={cancelEdit}
             >
               <Icon name="close" size={14} />
             </button>
@@ -183,7 +198,7 @@
                 aria-label={`Clone ${w.name}`}
                 title="Clone to new scenario"
                 data-testid={`ws-clone-${w.id}`}
-                onclick={() => void handleClone(w)}
+                onclick={() => void startClone(w)}
               >
                 <Icon name="copy" size={14} />
               </button>
@@ -209,11 +224,11 @@
             {/if}
           {/if}
         </div>
-        {#if renamingId === w.id && renameError}
+        {#if (renamingId === w.id || cloningId === w.id) && renameError}
           <div
             role="alert"
             class="bk-text-3"
-            style="color: var(--negative); font-size: 11px; padding: 0 8px 6px"
+            style="color: var(--negative); font-size: calc(11px * var(--font-scale, 1)); padding: 0 8px 6px"
             data-testid={`ws-rename-error-${w.id}`}
           >
             {renameError}

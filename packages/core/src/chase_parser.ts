@@ -28,35 +28,42 @@ export interface ParseChaseResult {
   warnings: string[];
   /** Lines that resembled a transaction but failed to fully parse. */
   unparsedSamples: string[];
+  /** True when the PDF didn't match the Chase template and rows were extracted
+   *  via a best-effort generic scan (UI should recommend the local AI parser). */
+  bestEffort?: boolean;
 }
 
-// MM/DD then maybe another MM/DD (post date), then some text, then an amount
-// like "$1,234.56" or "-$1,234.56" or just "1,234.56" or "-1,234.56".
+// MM/DD (or MM/DD/YY, MM/DD/YYYY), optional second post date, merchant text,
+// then amount: "$1,234.56", "-$1,234.56", "($1,234.56)", "1,234.56-", or "1,234.56 CR".
 export const TXN_LINE_RE =
-  /^(\d{1,2}\/\d{1,2})(?:\s+\d{1,2}\/\d{1,2})?\s+(.+?)\s+(-?\$?[\d,]+\.\d{2})\s*$/;
+  /^(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)(?:\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)?\s+(.+?)\s+(\(?-?\$?\s?[\d,]+\.\d{2}-?\)?(?:\s*CR)?)\s*$/i;
 
-// Two header formats observed across Chase products:
-//   Credit cards:  "Opening Date 03/08/2025" / "Closing Date 04/07/2025"
-//   Checking:      "April 22, 2025 through May 21, 2025"
-// Both must be supported; the prose form is the one real-world Chase checking
-// PDFs use exclusively, and without it every txn was being tagged with the
-// current year (silently breaking the Dec/Jan rollover machinery below).
+// Balance summary lines that start with a date on checking/card statements
+// but are NOT transactions.
+const BALANCE_NOISE_RE =
+  /^(?:opening|beginning|starting|previous|ending|closing|new|daily\s+ending)\s+balance\b|^balance\s+forward\b/i;
+
+// Header period formats observed across Chase & US bank PDFs:
+//   Credit cards (single line): "Opening/Closing Date 01/15/25 - 02/14/25"
+//   Credit cards (separate):    "Opening Date 03/08/2025" / "Closing Date 04/07/2025"
+//   Checking / prose:           "April 22, 2025 through May 21, 2025" or "Apr 22, 2025 - May 21, 2025"
+const RANGE_PERIOD_RE =
+  /(?:opening\s*\/\s*closing\s+date|statement\s+period|billing\s+period)[:\s]+(\d{1,2}\/\d{1,2}\/\d{2,4})\s*(?:-|–|—|to|through)\s*(\d{1,2}\/\d{1,2}\/\d{2,4})/i;
 const OPENING_RE = /opening\s+date[:\s]+(\d{1,2}\/\d{1,2}\/\d{2,4})/i;
 const CLOSING_RE = /(?:closing|statement)\s+date[:\s]+(\d{1,2}\/\d{1,2}\/\d{2,4})/i;
 
-// e.g. "April 22, 2025 through May 21, 2025"
-// Captures: 1=open month, 2=open day, 3=open year, 4=close month, 5=close day, 6=close year.
+// e.g. "April 22, 2025 through May 21, 2025" or "Apr 22, 2025 - May 21, 2025"
 const PROSE_PERIOD_RE =
-  /(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})\s+through\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})/i;
+  /(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2}),?\s+(\d{4})\s+(?:through|to|-|–|—)\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2}),?\s+(\d{4})/i;
 
 const MONTH_NAME_TO_NUM: Record<string, string> = {
-  january: "01", february: "02", march: "03", april: "04",
-  may: "05", june: "06", july: "07", august: "08",
-  september: "09", october: "10", november: "11", december: "12",
+  jan: "01", feb: "02", mar: "03", apr: "04",
+  may: "05", jun: "06", jul: "07", aug: "08",
+  sep: "09", oct: "10", nov: "11", dec: "12",
 };
 
 function monthNameToIso(month: string, day: string, year: string): string | null {
-  const mo = MONTH_NAME_TO_NUM[month.toLowerCase()];
+  const mo = MONTH_NAME_TO_NUM[month.slice(0, 3).toLowerCase()];
   if (!mo) return null;
   const da = day.padStart(2, "0");
   return `${year}-${mo}-${da}`;
@@ -76,6 +83,15 @@ export function extractStatementPeriod(
   let closeIso: string | null = null;
 
   for (const line of lines) {
+    if (!openIso || !closeIso) {
+      const rm = line.match(RANGE_PERIOD_RE);
+      if (rm && rm[1] && rm[2]) {
+        const o = parseMmDdYyyy(rm[1]);
+        const c = parseMmDdYyyy(rm[2]);
+        if (o && !openIso) openIso = o;
+        if (c && !closeIso) closeIso = c;
+      }
+    }
     if (!openIso || !closeIso) {
       const pm = line.match(PROSE_PERIOD_RE);
       if (pm && pm[1] && pm[2] && pm[3] && pm[4] && pm[5] && pm[6]) {
@@ -154,12 +170,27 @@ export function pickStatementYear(
 }
 
 export function parseChaseAmount(s: string): number | null {
-  const cleaned = s.replace(/[$,\s]/g, "");
+  let raw = s.trim();
+  let isCredit = false;
+  if (/\bCR$/i.test(raw)) {
+    isCredit = true;
+    raw = raw.replace(/\s*CR$/i, "").trim();
+  }
+  if (/^\(.*\)$/.test(raw)) {
+    isCredit = !isCredit;
+    raw = raw.slice(1, -1).trim();
+  }
+  if (raw.endsWith("-")) {
+    isCredit = !isCredit;
+    raw = raw.slice(0, -1).trim();
+  }
+  const cleaned = raw.replace(/[$,\s]/g, "");
   const n = Number(cleaned);
   if (!Number.isFinite(n)) return null;
+  const signed = isCredit ? -Math.abs(n) : n;
   // Chase convention: positive = charge, negative = payment/credit.
   // We store charges as negative, credits as positive (same as Amex parser).
-  return round2(-n);
+  return round2(-signed);
 }
 
 /** Parse a single line of Chase statement text. Returns null if it isn't a transaction. */
@@ -171,11 +202,14 @@ export function parseChaseLine(
   const m = line.match(TXN_LINE_RE);
   if (!m || !m[1] || !m[2] || !m[3]) return null;
   const desc = m[2].trim();
-  if (desc.length < 3) return null;
+  if (desc.length < 3 || BALANCE_NOISE_RE.test(desc)) return null;
   const amt = parseChaseAmount(m[3]);
   if (amt === null) return null;
+  const postedDate = m[1].split("/").length === 3
+    ? (parseMmDdYyyy(m[1]) ?? parseChaseDate(m[1], statementYear))
+    : parseChaseDate(m[1], statementYear);
   return {
-    postedDate: parseChaseDate(m[1], statementYear),
+    postedDate,
     merchantRaw: desc,
     merchantNormalized: normalizeMerchant(desc),
     amountDollars: amt,
@@ -188,7 +222,9 @@ interface PdfTextItem {
   transform: number[]; // 6-element affine
 }
 
-async function extractTextLines(filePath: string): Promise<string[]> {
+/** Extract visual text lines from a PDF using pdfjs with ±2pt baseline clustering.
+ *  Exported so the local AI statement parser can reuse the exact same text extractor. */
+export async function extractPdfTextLines(filePath: string): Promise<string[]> {
   const buf = readFileSync(filePath);
   // pdfjs needs a Uint8Array sized to its data, not a Node Buffer share.
   const data = new Uint8Array(buf.byteLength);
@@ -205,18 +241,25 @@ async function extractTextLines(filePath: string): Promise<string[]> {
     const tc = await page.getTextContent();
     const items = tc.items as PdfTextItem[];
 
-    // Group items into lines by their y-coordinate (transform[5]).
-    const byLine = new Map<number, PdfTextItem[]>();
-    for (const it of items) {
-      const y = Math.round(it.transform[5] ?? 0);
-      const arr = byLine.get(y) ?? [];
-      arr.push(it);
-      byLine.set(y, arr);
+    // Group items into visual lines by Y-coordinate with ±2.0pt tolerance.
+    // Sorting high-to-low first keeps items whose baselines drift by ~0.5–1.5pt
+    // (common between merchant text and right-aligned amounts) on the same line.
+    const sortedItems = items
+      .filter((it) => typeof it.str === "string" && it.str.length > 0)
+      .sort((a, b) => (b.transform[5] ?? 0) - (a.transform[5] ?? 0));
+    const lineGroups: Array<{ y: number; items: PdfTextItem[] }> = [];
+    const Y_TOLERANCE = 2.0;
+    for (const it of sortedItems) {
+      const y = it.transform[5] ?? 0;
+      const last = lineGroups[lineGroups.length - 1];
+      if (last && Math.abs(last.y - y) <= Y_TOLERANCE) {
+        last.items.push(it);
+      } else {
+        lineGroups.push({ y, items: [it] });
+      }
     }
-    // y decreases as we go down the page in PDF coords; sort high-to-low
-    const ys = [...byLine.keys()].sort((a, b) => b - a);
-    for (const y of ys) {
-      const lineItems = (byLine.get(y) ?? []).sort(
+    for (const group of lineGroups) {
+      const lineItems = group.items.sort(
         (a, b) => (a.transform[4] ?? 0) - (b.transform[4] ?? 0),
       );
       // Insert a space between items whose horizontal gap is large enough
@@ -270,16 +313,105 @@ export function parseChaseLines(lines: readonly string[]): ParseChaseResult {
   }
 
   if (txns.length === 0) {
-    warnings.push("No transactions extracted — verify statement format");
+    // Best-effort fallback for non-Chase bank/card PDFs (ISO dates, written
+    // month dates like "Jan 15" / "15 Jan", hyphenated dates, etc.).
+    const bestTxns = bestEffortScanPdfLines(lines, openIso, closeIso, fallbackYear);
+    if (bestTxns.length > 0) {
+      return {
+        txns: bestTxns,
+        bestEffort: true,
+        warnings: [
+          `Unrecognized PDF template — ran best-effort extraction (${bestTxns.length} transaction${bestTxns.length === 1 ? "" : "s"}). Review carefully or try the local AI parser.`,
+        ],
+        unparsedSamples,
+      };
+    }
+    warnings.push("No transactions extracted — verify statement format or try the local AI parser");
   }
 
   return { txns, warnings, unparsedSamples };
 }
 
+const BEST_EFFORT_PDF_RE =
+  /^(?:(\d{4}[/-]\d{1,2}[/-]\d{1,2})|(\d{1,2}-\d{1,2}(?:-\d{2,4})?)|((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,?\s+\d{2,4})?)|(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?(?:\s+\d{2,4})?))\s+(.+?)\s+(\(?-?\$?\s?[\d,]+\.\d{2}-?\)?(?:\s*CR)?)\s*$/i;
+
+function parseFlexiblePdfDate(
+  raw: string,
+  openIso: string | null,
+  closeIso: string | null,
+  fallbackYear: number,
+): string | null {
+  const t = raw.trim();
+  let m = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/.exec(t);
+  if (m) return `${m[1]}-${m[2]!.padStart(2, "0")}-${m[3]!.padStart(2, "0")}`;
+  m = /^(\d{1,2})-(\d{1,2})(?:-(\d{2,4}))?$/.exec(t);
+  if (m) {
+    if (m[3]) {
+      const y = m[3].length === 2 ? (Number(m[3]) < 70 ? `20${m[3]}` : `19${m[3]}`) : m[3];
+      return `${y}-${m[1]!.padStart(2, "0")}-${m[2]!.padStart(2, "0")}`;
+    }
+    const y = pickStatementYear(`${m[1]}/${m[2]}`, openIso, closeIso, fallbackYear);
+    return `${y}-${m[1]!.padStart(2, "0")}-${m[2]!.padStart(2, "0")}`;
+  }
+  m = /^([a-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{2,4}))?$/i.exec(t);
+  if (m) {
+    const mo = MONTH_NAME_TO_NUM[m[1]!.slice(0, 3).toLowerCase()];
+    if (!mo) return null;
+    const da = m[2]!.padStart(2, "0");
+    if (m[3]) {
+      const y = m[3].length === 2 ? (Number(m[3]) < 70 ? `20${m[3]}` : `19${m[3]}`) : m[3];
+      return `${y}-${mo}-${da}`;
+    }
+    const y = pickStatementYear(`${mo}/${da}`, openIso, closeIso, fallbackYear);
+    return `${y}-${mo}-${da}`;
+  }
+  m = /^(\d{1,2})\s+([a-z]{3,9})\.?(?:\s+(\d{2,4}))?$/i.exec(t);
+  if (m) {
+    const mo = MONTH_NAME_TO_NUM[m[2]!.slice(0, 3).toLowerCase()];
+    if (!mo) return null;
+    const da = m[1]!.padStart(2, "0");
+    if (m[3]) {
+      const y = m[3].length === 2 ? (Number(m[3]) < 70 ? `20${m[3]}` : `19${m[3]}`) : m[3];
+      return `${y}-${mo}-${da}`;
+    }
+    const y = pickStatementYear(`${mo}/${da}`, openIso, closeIso, fallbackYear);
+    return `${y}-${mo}-${da}`;
+  }
+  return null;
+}
+
+function bestEffortScanPdfLines(
+  lines: readonly string[],
+  openIso: string | null,
+  closeIso: string | null,
+  fallbackYear: number,
+): RawTxn[] {
+  const out: RawTxn[] = [];
+  for (const line of lines) {
+    const m = line.match(BEST_EFFORT_PDF_RE);
+    if (!m) continue;
+    const dateToken = m[1] || m[2] || m[3] || m[4] || "";
+    const desc = (m[5] ?? "").trim();
+    const amtRaw = m[6] ?? "";
+    if (desc.length < 3 || BALANCE_NOISE_RE.test(desc)) continue;
+    const postedDate = parseFlexiblePdfDate(dateToken, openIso, closeIso, fallbackYear);
+    const amt = parseChaseAmount(amtRaw);
+    if (!postedDate || amt === null) continue;
+    out.push({
+      postedDate,
+      merchantRaw: desc,
+      merchantNormalized: normalizeMerchant(desc),
+      amountDollars: amt,
+      accountType: "unknown",
+    });
+  }
+  return out;
+}
+
 export async function parseChasePdf(filePath: string): Promise<ParseChaseResult> {
   let lines: string[];
   try {
-    lines = await extractTextLines(filePath);
+    lines = await extractPdfTextLines(filePath);
   } catch (e) {
     return {
       txns: [],

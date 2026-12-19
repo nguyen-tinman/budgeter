@@ -502,7 +502,8 @@ describe("POST /api/chat — auto-compaction", () => {
     expect(client.calls).toHaveLength(2);
     const [summCall, mainCall] = client.calls;
     expect(summCall!.tools).toBeUndefined();
-    expect(summCall!.chat_template_kwargs).toEqual({ enable_thinking: false });
+    expect(summCall!.chat_template_kwargs).toEqual({ reasoning_effort: "low" });
+    expect(summCall!.reasoning_budget).toBe(0);
     expect(summCall!.messages[0]!.role).toBe("system");
     expect(summCall!.messages[0]!.content).toMatch(/Summarize this BudgetKit/);
     // Older history (32 entries — 40 minus the 8 kept verbatim) should

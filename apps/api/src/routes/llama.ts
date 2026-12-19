@@ -25,6 +25,7 @@ import { defaultLlamaUrl } from "../services/llama_client.js";
 import { updateLlama, type UpdateOptions } from "../services/llama_updater.js";
 import { startSetup, getSetupStatus } from "../services/setup_orchestrator.js";
 import { isRunning as setupIsRunning, reset as resetSetupProgress } from "../services/setup_progress.js";
+import { appendDiagnosticLog } from "../services/diag_log.js";
 import { openDb, appSettingsRepo, type AppSettingsRepo } from "@budgetkit/db";
 
 /** app_settings key under which we persist the last-used model id. */
@@ -37,6 +38,9 @@ export interface LlamaRouterOptions {
   /** Override the last-used-model persistence (tests pass an in-memory stub;
    *  prod uses the app_settings table). */
   settings?: AppSettingsRepo;
+  /** Auto-start llama-server after one-click setup finishes. Defaults to true
+   *  when using the real shared launcher. */
+  autoStartAfterSetup?: boolean;
 }
 
 let sharedLauncher: LlamaLauncher | null = null;
@@ -57,6 +61,31 @@ function getLauncher(opts: LlamaRouterOptions): LlamaLauncher {
  */
 export function currentLlamaUrl(): string {
   return sharedLauncher ? sharedLauncher.resolveUrl() : defaultLlamaUrl();
+}
+
+/** Active context & reply caps from the running llama-server profile. Falls
+ *  back to defaultProfile() when stopped so chat.ts stays synced after GPU
+ *  context step-down (96k → 64k → 32k) or CPU fallback. */
+export function currentLlamaLimits(): { ctxSize: number; maxTokens: number } {
+  const active = sharedLauncher?.getActiveProfile();
+  if (active) return { ctxSize: active.ctxSize, maxTokens: active.maxTokens };
+  const def = defaultProfile();
+  return { ctxSize: def.ctxSize, maxTokens: def.maxTokens };
+}
+
+/** Shared launcher status snapshot for /api/diagnostics. */
+export function getSharedLlamaStatus() {
+  return getLauncher({}).getStatus();
+}
+
+/** Restart the shared launcher onto the last-used or recommended model (used
+ *  by /api/diagnostics/repair). */
+export async function restartSharedLlama() {
+  const launcher = getLauncher({});
+  const detected = detectModels();
+  const lastUsed = appSettingsRepo(openDb()).get(LAST_MODEL_KEY);
+  const modelId = selectModelId(detected, lastUsed) ?? undefined;
+  return launcher.restart(launchProfile(modelId));
 }
 
 /**
@@ -246,7 +275,30 @@ export function llamaRouter(opts: LlamaRouterOptions = {}): Hono {
     const recommended = chooseSetupModel(detectGpu());
     const modelId =
       body.model && modelById(body.model) ? body.model : recommended.modelId;
-    const r = startSetup({ modelId });
+    const shouldAutoStart = opts.autoStartAfterSetup ?? !opts.launcher;
+    const r = startSetup({
+      modelId,
+      onComplete: shouldAutoStart
+        ? async (completedModelId) => {
+            if (process.env.LLAMA_SERVER_URL) return;
+            const started = await getLauncher(opts).start(launchProfile(completedModelId));
+            if (started.status !== "error") {
+              getSettings(opts).set(LAST_MODEL_KEY, completedModelId);
+              appendDiagnosticLog(
+                "setup",
+                "info",
+                `auto-started llama-server after setup (model=${completedModelId}, status=${started.status})`,
+              );
+            } else {
+              appendDiagnosticLog(
+                "setup",
+                "warn",
+                `post-setup auto-start failed: ${started.errorTail ?? "unknown"}`,
+              );
+            }
+          }
+        : undefined,
+    });
     if (r.alreadyRunning) {
       return c.json(
         { ok: false, error: "already_running", state: getSetupStatus() },

@@ -56,6 +56,13 @@ describe("stripThinkBlocks (non-streaming)", () => {
   it("handles empty / falsy input", () => {
     expect(stripThinkBlocks("")).toBe("");
   });
+
+  it("removes K2 Horizon <ifm|think* > blocks", () => {
+    expect(stripThinkBlocks("<ifm|think>\nstep 1\n</ifm|think>\n\nDone.")).toBe("Done.");
+    expect(stripThinkBlocks("<ifm|think_fast>quick</ifm|think_fast>Answer")).toBe("Answer");
+    expect(stripThinkBlocks("<ifm|think_faster>x</ifm|think_faster>\nOK")).toBe("OK");
+    expect(stripThinkBlocks("Hi. <ifm|think>truncated")).toBe("Hi. ");
+  });
 });
 
 describe("createThinkStreamFilter (streaming)", () => {
@@ -140,5 +147,15 @@ describe("inThinkBlock (drives the 'Thinking…' indicator for inline mode)", ()
     expect(f.inThinkBlock()).toBe(false);
     f.push("nk>reasoning");
     expect(f.inThinkBlock()).toBe(true);
+  });
+
+  it("suppresses K2 Horizon <ifm|think*> tags split across chunks", () => {
+    expect(runStream(["<ifm|", "think>secret</ifm|th", "ink>\n\nFinal."])).toBe("Final.");
+    expect(runStream(["<ifm|think_fast>s</ifm|think_fast>Fast"])).toBe("Fast");
+    const f = createThinkStreamFilter();
+    f.push("<ifm|think_faster>mid");
+    expect(f.inThinkBlock()).toBe(true);
+    expect(f.push("</ifm|think_faster>ok")).toBe("ok");
+    expect(f.inThinkBlock()).toBe(false);
   });
 });

@@ -25,17 +25,20 @@ import {
 } from "./setup_progress.js";
 import { updateLlama } from "./llama_updater.js";
 import { downloadFile } from "./model_downloader.js";
+import { appendDiagnosticLog } from "./diag_log.js";
 import {
   findInstalledLlamaServer,
   fromProjectRoot,
   hasVulkanBackend,
+  installedLlamaBuild,
+  MIN_LLAMA_BUILD,
   MODEL_REGISTRY,
   modelById,
 } from "./llama_launcher.js";
 
-/** Default model id — the bundled Qwen3.5-2B-MTP. The URL + on-disk path are
- *  resolved from the launcher's MODEL_REGISTRY so the download source has a
- *  single source of truth shared with detection/selection. */
+/** Default model id — the bundled K2-Horizon-3.7B (Q5_K_M). The URL + on-disk
+ *  path are resolved from the launcher's MODEL_REGISTRY so the download source
+ *  has a single source of truth shared with detection/selection. */
 const DEFAULT_MODEL_ID = MODEL_REGISTRY[0]!.id;
 /** Where the llama.cpp release archive lands + extracts. */
 const DEFAULT_BIN_DIR = "bin/llama-cpp";
@@ -53,6 +56,9 @@ export interface OrchestrateOptions {
   llamaUpdater?: typeof updateLlama;
   /** Override downloadFile for tests. */
   downloader?: typeof downloadFile;
+  /** Optional non-fatal hook invoked after Step 2 completes (e.g. auto-start
+   *  llama-server so first-time users don't have to click Start manually). */
+  onComplete?: (modelId: string) => void | Promise<void>;
 }
 
 /** Kick off the setup pipeline. Returns immediately with the initial
@@ -87,17 +93,26 @@ async function runPipeline(opts: OrchestrateOptions): Promise<void> {
   const modelUrl = opts.modelUrl ?? spec.url;
 
   // Step 1: download + extract llama.cpp. Skip only if the binary is
-  // already present AND the install ships the Vulkan backend (Vulkan is
-  // our default — a CPU-only binary forces a re-download so the launcher
-  // can offload to GPU. The launcher itself falls back to CPU at runtime
-  // if no compatible device is found, so we don't lose the CPU path).
+  // already present, ships the Vulkan backend, AND is new enough to run the
+  // bundled model (K2 Horizon requires >= b11454). Older installs or CPU-only
+  // builds force an update so GPU offload and K2 Horizon both work out of the
+  // box. The launcher itself falls back to CPU at runtime if no GPU is found.
   const existingBin = findInstalledLlamaServer();
-  if (existingBin && hasVulkanBackend()) {
-    beginStep1("Already installed (Vulkan)");
+  const existingBuild = existingBin ? installedLlamaBuild(existingBin) : null;
+  const buildOk = existingBuild !== null && existingBuild >= MIN_LLAMA_BUILD;
+  // macOS builds use Metal instead of Vulkan, so don't require ggml-vulkan there.
+  const backendOk = process.platform === "darwin" || hasVulkanBackend();
+  if (existingBin && backendOk && buildOk) {
+    const label = process.platform === "darwin" ? "Metal" : "Vulkan";
+    beginStep1(`Already installed (${label}, b${existingBuild})`);
     updateStep1({ bytesDone: 1, bytesTotal: 1, percent: 100 });
-    finishStep1(`Found existing Vulkan-capable binary at ${existingBin}`);
+    finishStep1(`Found existing ${label}-capable binary (b${existingBuild}) at ${existingBin}`);
   } else {
-    if (existingBin) {
+    if (existingBin && backendOk) {
+      beginStep1(
+        `Updating llama.cpp (${existingBuild !== null ? `b${existingBuild}` : "unknown build"} < b${MIN_LLAMA_BUILD} required for K2 Horizon)…`,
+      );
+    } else if (existingBin) {
       beginStep1("Replacing CPU-only binary with Vulkan build…");
     } else {
       beginStep1("Querying GitHub for latest release…");
@@ -126,7 +141,9 @@ async function runPipeline(opts: OrchestrateOptions): Promise<void> {
       });
       finishStep1("Installed");
     } catch (err) {
-      failStep1(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      appendDiagnosticLog("setup", "error", `setup failed at step 1: ${msg}`);
+      failStep1(msg);
       return;
     }
   }
@@ -142,6 +159,11 @@ async function runPipeline(opts: OrchestrateOptions): Promise<void> {
     updateStep2({ bytesDone: size, bytesTotal: size, percent: 100 });
     finishStep2(`Found existing GGUF (${formatBytes(size)}) at ${modelAbsPath}`);
     finishRun();
+    if (opts.onComplete) {
+      Promise.resolve(opts.onComplete(spec.id)).catch((err) => {
+        appendDiagnosticLog("setup", "warn", `post-setup hook failed: ${(err as Error).message}`);
+      });
+    }
     return;
   }
   // If a file exists but failed validation, remove it so the rename in the
@@ -172,8 +194,16 @@ async function runPipeline(opts: OrchestrateOptions): Promise<void> {
     });
     finishStep2("Downloaded");
     finishRun();
+    appendDiagnosticLog("setup", "info", `setup completed for model=${spec.id}`);
+    if (opts.onComplete) {
+      Promise.resolve(opts.onComplete(spec.id)).catch((err) => {
+        appendDiagnosticLog("setup", "warn", `post-setup hook failed: ${(err as Error).message}`);
+      });
+    }
   } catch (err) {
-    failStep2(err instanceof Error ? err.message : String(err));
+    const msg = err instanceof Error ? err.message : String(err);
+    appendDiagnosticLog("setup", "error", `setup failed at step 2: ${msg}`);
+    failStep2(msg);
   }
 }
 

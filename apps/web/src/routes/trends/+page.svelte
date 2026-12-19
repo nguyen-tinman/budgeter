@@ -382,7 +382,7 @@
         disabled={windowMonths >= 24}
         onclick={() => (windowMonths = Math.min(24, windowMonths + 1))}
       >+</button>
-      <span style="font-family: var(--font-num); font-size: 12px; min-width: 80px; color: var(--text-2)">
+      <span style="font-family: var(--font-num); font-size: calc(12px * var(--font-scale, 1)); min-width: 80px; color: var(--text-2)">
         {windowMonths === 1 ? "no smoothing" : `${windowMonths} months`}
       </span>
     </div>
@@ -464,7 +464,7 @@
         <div
           class="bk-text-3"
           data-testid="trends-percent-note"
-          style="font-size: 12px; margin-bottom: 8px"
+          style="font-size: calc(12px * var(--font-scale, 1)); margin-bottom: 8px"
         >
           % of income hidden for months with $0 take-home.
         </div>
@@ -544,7 +544,7 @@
               </div>
               <div class="ti-stat">
                 <span class="ti-lbl">Peak</span>
-                <span class="ti-val bk-num">{formatDollarsWhole(ins.peakVal)} <span class="bk-text-3" style="font-size: 10px">{ins.peakLabel}</span></span>
+                <span class="ti-val bk-num">{formatDollarsWhole(ins.peakVal)} <span class="bk-text-3" style="font-size: calc(10px * var(--font-scale, 1))">{ins.peakLabel}</span></span>
               </div>
             </div>
           </div>
@@ -574,7 +574,7 @@
           >
             <span class="swatch" style:background={active ? c.color : undefined}></span>
             <span class="name">{c.name}</span>
-            <span class="avg">{formatDollarsWhole(latest)}<span class="bk-text-3" style="font-size: 10px; margin-left: 2px">/mo</span></span>
+            <span class="avg">{formatDollarsWhole(latest)}<span class="bk-text-3" style="font-size: calc(10px * var(--font-scale, 1)); margin-left: 2px">/mo</span></span>
             {#if yoyVal != null}
               <span class="yoy {yoyVal > 0.02 ? 'pos' : yoyVal < -0.02 ? 'neg' : ''}">
                 {yoyVal > 0 ? "+" : ""}{(yoyVal * 100).toFixed(0)}%
@@ -589,7 +589,7 @@
   {/if}
 
   {#if (trends?.undatedOneTimeCount ?? 0) > 0}
-    <p class="bk-text-3" style="font-size: 12px; margin-top: 8px" data-testid="trends-undated-note">
+    <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 8px" data-testid="trends-undated-note">
       {trends!.undatedOneTimeCount} one-time expense{trends!.undatedOneTimeCount === 1 ? "" : "s"} have no spend month and are not shown
       {#if (trends!.undatedOneTimeLabels ?? []).length > 0}
         ({trends!.undatedOneTimeLabels.slice(0, 5).join(", ")}{trends!.undatedOneTimeCount > 5 ? ", …" : ""})
@@ -634,7 +634,7 @@
   }
   .ti-name {
     font-weight: 600;
-    font-size: 13px;
+    font-size: calc(13px * var(--font-scale, 1));
     margin-bottom: 8px;
   }
   .ti-grid {
@@ -648,12 +648,12 @@
     gap: 1px;
   }
   .ti-lbl {
-    font-size: 10px;
+    font-size: calc(10px * var(--font-scale, 1));
     color: var(--text-3, #888);
     text-transform: uppercase;
     letter-spacing: 0.04em;
   }
   .ti-val {
-    font-size: 14px;
+    font-size: calc(14px * var(--font-scale, 1));
   }
 </style>

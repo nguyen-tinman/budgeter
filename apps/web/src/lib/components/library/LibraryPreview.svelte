@@ -204,7 +204,7 @@
         </div>
       </div>
       <div class="lib-num">{formatDollars(c.amountDollars)}</div>
-      <div class="bk-text" style="font-size: 12px; color: var(--text-2)">{c.frequency}</div>
+      <div class="bk-text" style="font-size: calc(12px * var(--font-scale, 1)); color: var(--text-2)">{c.frequency}</div>
       <div class="lib-num">{formatDollars(monthly)}/mo</div>
       <div>
         <span class="lib-reason" data-reason={c.seedReason}>{c.seedReason}</span>
@@ -215,7 +215,7 @@
         </div>
         <span class="lib-conf-num">{c.cadenceConfidence != null ? `${(c.cadenceConfidence * 100).toFixed(0)}%` : "—"}</span>
       </div>
-      <div class="bk-text-3" style="font-size: 11px">{c.feeKind ?? ""}</div>
+      <div class="bk-text-3" style="font-size: calc(11px * var(--font-scale, 1))">{c.feeKind ?? ""}</div>
     </button>
   {/each}
 </div>

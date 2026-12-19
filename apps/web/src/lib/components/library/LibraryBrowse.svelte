@@ -131,6 +131,13 @@
   );
 </script>
 
+{#if files.length === 0}
+  <div class="lib-empty" data-testid="lib-no-files">
+    <strong style="display: block; margin-bottom: 4px; color: var(--text)">No statements added yet</strong>
+    Click <strong>Choose files…</strong> above (or drag and drop PDF, XLSX, or CSV statements into the box) to get started.
+    You can also add expenses by hand on the <a href="/budget#expenses" style="color: var(--accent)">Budget</a> tab.
+  </div>
+{:else}
 <!-- Toolbar -->
 <div class="lib-toolbar" data-testid="lib-browse-toolbar">
   <div class="bk-search" style="flex: 1; min-width: 220px">
@@ -376,4 +383,5 @@
       </div>
     {/each}
   </div>
+{/if}
 {/if}

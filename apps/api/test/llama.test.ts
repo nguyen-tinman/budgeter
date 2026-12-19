@@ -155,46 +155,64 @@ describe("llama_launcher — spawn + health loop (stubbed)", () => {
 });
 
 describe("llama_launcher — model registry + detection (pure)", () => {
-  // Derive the smaller/larger ids from the registry so these tests don't
-  // hard-code names and survive a registry rename.
-  const sorted = [...MODEL_REGISTRY].sort((a, b) => a.sizeRank - b.sizeRank);
-  const smaller = sorted[0]!;
-  const larger = sorted[sorted.length - 1]!;
+  const onlyModel = MODEL_REGISTRY[0]!;
 
-  it("registry contains at least the 2B and 4B with distinct sizeRanks", () => {
-    expect(MODEL_REGISTRY.length).toBeGreaterThanOrEqual(2);
-    expect(smaller.sizeRank).toBeLessThan(larger.sizeRank);
-    expect(smaller.id).not.toBe(larger.id);
+  it("registry contains K2 Horizon 3.7B with unique ids and filenames", () => {
+    expect(MODEL_REGISTRY.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(MODEL_REGISTRY.map((m) => m.id)).size).toBe(MODEL_REGISTRY.length);
+    expect(new Set(MODEL_REGISTRY.map((m) => m.fileName)).size).toBe(MODEL_REGISTRY.length);
+    expect(onlyModel.id).toBe("k2-horizon-3.7b");
+    expect(onlyModel.fileName).toBe("K2-Horizon-3.7B-Q6_K.gguf");
   });
 
   it("modelById resolves known ids and returns undefined for unknown", () => {
-    expect(modelById(smaller.id)?.id).toBe(smaller.id);
+    expect(modelById(onlyModel.id)?.id).toBe(onlyModel.id);
     expect(modelById("does-not-exist")).toBeUndefined();
   });
 
   it("modelPathFor resolves under data/models with the spec fileName", () => {
-    const p = modelPathFor(smaller);
+    const p = modelPathFor(onlyModel);
     // Forward/back slashes differ per-OS; assert the tail is stable.
-    expect(p.replace(/\\/g, "/")).toContain(`data/models/${smaller.fileName}`);
+    expect(p.replace(/\\/g, "/")).toContain(`data/models/${onlyModel.fileName}`);
   });
 
   it("detectModels reports presence via the injected existsFn (no real files)", () => {
-    // Only the larger model 'exists' on disk.
-    const existsFn = (path: string) => path.includes(larger.fileName);
+    const existsFn = (path: string) => path.includes(onlyModel.fileName);
     const detected = detectModels(existsFn);
-    const byId = new Map(detected.map((d) => [d.spec.id, d.present]));
-    expect(byId.get(larger.id)).toBe(true);
-    expect(byId.get(smaller.id)).toBe(false);
+    expect(detected[0]?.present).toBe(true);
+    expect(detectModels(() => false)[0]?.present).toBe(false);
   });
 });
 
 describe("llama_launcher — selectModelId default policy (pure)", () => {
   const a: { spec: ModelSpec; present: boolean } = {
-    spec: { id: "small", label: "S", fileName: "s.gguf", url: "u", sizeRank: 1, blurb: "", specType: "none" },
+    spec: {
+      id: "small",
+      label: "S",
+      fileName: "s.gguf",
+      url: "u",
+      sizeRank: 1,
+      blurb: "",
+      specType: "none",
+      vramMib: { mtp: 0, noMtp: 1000 },
+      specDraftNMax: 0,
+      cpuCapable: true,
+    },
     present: false,
   };
   const b: { spec: ModelSpec; present: boolean } = {
-    spec: { id: "big", label: "B", fileName: "b.gguf", url: "u", sizeRank: 2, blurb: "", specType: "none" },
+    spec: {
+      id: "big",
+      label: "B",
+      fileName: "b.gguf",
+      url: "u",
+      sizeRank: 2,
+      blurb: "",
+      specType: "none",
+      vramMib: { mtp: 0, noMtp: 2000 },
+      specDraftNMax: 0,
+      cpuCapable: false,
+    },
     present: false,
   };
 
@@ -241,6 +259,7 @@ function memSettings(initial: Record<string, string> = {}): AppSettingsRepo {
 
 describe("llama_updater — pickAsset", () => {
   const sampleAssets = [
+    { name: "cudart-llama-bin-win-cuda-13.5-x64.zip", browser_download_url: "u0", size: 1 },
     { name: "llama-b6789-bin-win-cuda-x64.zip", browser_download_url: "u1", size: 1 },
     { name: "llama-b6789-bin-win-x64.zip", browser_download_url: "u2", size: 1 },
     { name: "llama-b6789-bin-ubuntu-x64.zip", browser_download_url: "u3", size: 1 },
@@ -248,9 +267,9 @@ describe("llama_updater — pickAsset", () => {
     { name: "llama-b6789-bin-win-vulkan-x64.zip", browser_download_url: "u5", size: 1 },
   ];
 
-  it("picks CUDA asset on Windows when hasCuda is true", () => {
+  it("picks CUDA asset on Windows when hasCuda is true (skipping cudart-*)", () => {
     const a = pickAsset(sampleAssets, "win32", "x64", true);
-    expect(a?.name).toMatch(/win-cuda-x64/);
+    expect(a?.name).toBe("llama-b6789-bin-win-cuda-x64.zip");
   });
 
   it("picks Vulkan Windows asset by default when no CUDA", () => {
@@ -337,6 +356,56 @@ describe("llama_updater — dryRun against stubbed GitHub API", () => {
     expect(r.assetUrl).toBe("https://example/win.zip");
     expect(r.swapped).toBe(false);
     expect(r.dryRun).toBe(true);
+  });
+
+  it("skips source-only semantic-version releases and drafts when given a releases array", async () => {
+    const releases = [
+      { tag_name: "v1.2.0", name: "v1.2.0", published_at: "2026-12-16T00:00:00Z", draft: false, assets: [] },
+      {
+        tag_name: "b13499",
+        name: "draft",
+        published_at: "2026-12-19T03:00:00Z",
+        draft: true,
+        assets: [{ name: "llama-b13499-bin-win-vulkan-x64.zip", browser_download_url: "https://example/draft.zip", size: 1 }],
+      },
+      {
+        tag_name: "b13494",
+        name: "b13494",
+        published_at: "2026-12-19T02:29:50Z",
+        draft: false,
+        assets: [
+          { name: "llama-b13494-bin-win-vulkan-x64.zip", browser_download_url: "https://example/b13494.zip", size: 1234 },
+        ],
+      },
+    ];
+    const fetcher = (async (_url: string) => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      async json() { return releases; },
+    })) as unknown as typeof fetch;
+
+    const { updateLlama } = await import("../src/services/llama_updater.js");
+    const r = await updateLlama({
+      fetcher,
+      platform: "win32",
+      arch: "x64",
+      hasCuda: false,
+      dryRun: true,
+    });
+    expect(r.tag).toBe("b13494");
+    expect(r.assetName).toBe("llama-b13494-bin-win-vulkan-x64.zip");
+    expect(r.assetUrl).toBe("https://example/b13494.zip");
+  });
+});
+
+describe("llama_launcher — parseLlamaBuild", () => {
+  it("parses both old and new llama-server --version formats", async () => {
+    const { parseLlamaBuild } = await import("../src/services/llama_launcher.js");
+    expect(parseLlamaBuild("version: 9354 (9777256c3)")).toBe(9354);
+    expect(parseLlamaBuild("version: 0.1.0-dev (build 10423, commit a94d563ed)")).toBe(10423);
+    expect(parseLlamaBuild("version: 1.2.0 (build 13494, commit abcdef123)")).toBe(13494);
+    expect(parseLlamaBuild("no version here")).toBeNull();
   });
 });
 
@@ -776,9 +845,9 @@ describe("C5 — model_digests manifest", () => {
 
   it("lookupDigest: pinned / absent / TODO states", async () => {
     const { lookupDigest, MODEL_DIGESTS } = await import("../src/services/model_digests.js");
-    expect(lookupDigest("Qwen3.5-2B-Q5_K_S.gguf")).toEqual({
+    expect(lookupDigest("K2-Horizon-3.7B-Q6_K.gguf")).toEqual({
       state: "pinned",
-      sha256: "4cf8768832f5d52827916c4cc1e3d5371083558c0f4f99fef371cd7060c3ad4e",
+      sha256: "c1a208b130eb37494bcfe4b9a34d9dae5be72a123e4557658363dd8d6a562255",
     });
     expect(lookupDigest("never-heard-of-it.gguf")).toEqual({ state: "absent" });
     // TODO placeholder entries report "todo" (warn-and-proceed downstream).
@@ -848,8 +917,8 @@ describe("C5 — downloadFile SHA-256 verification (fixture buffers)", () => {
     const { downloadFile } = await import("../src/services/model_downloader.js");
     const env = await fixtureEnv();
     try {
-      // basename matches the pinned 2B entry; fixture bytes obviously do not.
-      const dest = env.join(env.dir, "Qwen3.5-2B-Q5_K_S.gguf");
+      // basename matches the pinned K2-Horizon-3.7B entry; fixture bytes obviously do not.
+      const dest = env.join(env.dir, "K2-Horizon-3.7B-Q6_K.gguf");
       await expect(
         downloadFile("https://example/x", dest, { fetcher: env.fetcher }),
       ).rejects.toThrow(/SHA-256 mismatch/);
@@ -1073,49 +1142,38 @@ describe("llama_launcher — GPU detection + setup default", () => {
     expect(parseDeviceList("Available devices:\n(none)\n")).toEqual([]);
   });
 
-  it("downloads the smaller model when there is no GPU", () => {
-    const choice = chooseSetupModel(null);
-    expect(choice.modelId).toBe(small.id);
-    expect(choice.reason).toMatch(/no gpu/i);
-  });
-
-  it("downloads the smaller model on a small GPU", () => {
-    const gpu: GpuInfo = { name: "Intel Iris Xe", totalMiB: 4096, freeMiB: 3800 };
-    const choice = chooseSetupModel(gpu);
-    expect(choice.modelId).toBe(small.id);
-    // The band where 4B weights fit but a full-context KV cache would not is
-    // exactly the case a naive "does it fit on disk" check gets wrong.
-    expect(choice.reason).toContain("Intel Iris Xe");
-  });
-
-  it("downloads the larger model once there is real headroom", () => {
-    const gpu: GpuInfo = { name: "NVIDIA GeForce RTX 5060 Ti", totalMiB: 15962, freeMiB: 15194 };
-    const choice = chooseSetupModel(gpu);
+  it("selects K2 Horizon 3.7B cleanly regardless of GPU reading", () => {
+    expect(chooseSetupModel(null).modelId).toBe(small.id);
+    const smallGpu: GpuInfo = { name: "Intel Iris Xe", totalMiB: 4096, freeMiB: 3800 };
+    expect(chooseSetupModel(smallGpu).modelId).toBe(small.id);
+    const bigGpu: GpuInfo = { name: "NVIDIA GeForce RTX 5060 Ti", totalMiB: 15962, freeMiB: 15194 };
+    const choice = chooseSetupModel(bigGpu);
     expect(choice.modelId).toBe(large.id);
     expect(choice.reason).toContain(large.label);
   });
 
-  it("treats the threshold itself as sufficient", () => {
-    const at: GpuInfo = { name: "GPU", totalMiB: 8192, freeMiB: GPU_VRAM_MIB_FOR_LARGE_MODEL };
-    const below: GpuInfo = { ...at, freeMiB: GPU_VRAM_MIB_FOR_LARGE_MODEL - 1 };
-    expect(chooseSetupModel(at).modelId).toBe(large.id);
-    expect(chooseSetupModel(below).modelId).toBe(small.id);
-  });
-
-  it("runs both registry models with MTP self-draft speculation", () => {
+  it("launches K2 Horizon 3.7B with recommended sampler and optimal flags", () => {
     for (const spec of MODEL_REGISTRY) {
-      expect(spec.specType).toBe("draft-mtp");
-      const args = buildArgs({ ...defaultProfile(spec.id), modelPath: "/m.gguf" });
-      expect(args).toContain("--spec-type");
-      expect(args[args.indexOf("--spec-type") + 1]).toBe("draft-mtp");
+      expect(spec.specType).toBe("none");
+      const p = { ...defaultProfile(spec.id), modelPath: "/m.gguf" };
+      expect(p.temperature).toBe(1.0);
+      expect(p.topP).toBe(0.95);
+      expect(p.topK).toBe(0);
+      expect(p.minP).toBe(0.0);
+      expect(p.repeatPenalty).toBe(1.0);
+      expect(p.maxTokens).toBe(32768);
+      expect(p.ctxSize).toBe(98304);
+      const args = buildArgs(p);
+      expect(args).not.toContain("--spec-type");
+      expect(args).not.toContain("--spec-draft-n-max");
+      expect(args[args.indexOf("-b") + 1]).toBe("2048");
+      expect(args[args.indexOf("-ub") + 1]).toBe("512");
+      expect(args).toContain("--no-reasoning-preserve");
     }
   });
 
-  it("gives the MTP 4B its own filename so a plain 4B is never mistaken for it", () => {
-    // Both upstream repos publish UD-Q5_K_XL under the same name; sharing it
-    // would let a headless GGUF be launched with --spec-type draft-mtp.
+  it("keeps filenames unique across the registry", () => {
     const names = MODEL_REGISTRY.map((m) => m.fileName);
     expect(new Set(names).size).toBe(names.length);
-    expect(large.fileName).toContain("MTP");
   });
 });

@@ -8,9 +8,20 @@ import { SCHEMA_VERSION, backfillOneTimeSpendDates } from "@budgetkit/core";
 import { openDb, migrate, buildToolCtx } from "@budgetkit/db";
 import { toolsRouter } from "./routes/tools.js";
 import { chatRouter } from "./routes/chat.js";
-import { llamaRouter, autoStartLlama, killSharedLlamaSync } from "./routes/llama.js";
+import {
+  llamaRouter,
+  autoStartLlama,
+  killSharedLlamaSync,
+  getSharedLlamaStatus,
+  restartSharedLlama,
+} from "./routes/llama.js";
 import { undoRouter } from "./routes/undo.js";
 import { customPageStatusRouter } from "./routes/custom_page_status.js";
+import { diagnosticsRouter } from "./routes/diagnostics.js";
+import { statementsRouter } from "./routes/statements.js";
+import { backupRouter } from "./routes/backup.js";
+import { ensureRuntimeFolders } from "./services/diagnostics.js";
+import { appendDiagnosticLog } from "./services/diag_log.js";
 
 /** Anchor cwd to the project root before any tool handler runs. Some tools
  *  (list_statements, catalogue_expenses) resolve paths via
@@ -40,6 +51,7 @@ function chdirToProjectRoot(): void {
   // Tools that need ./statements will fail visibly; the API still runs.
 }
 chdirToProjectRoot();
+ensureRuntimeFolders();
 
 const app = new Hono();
 
@@ -112,14 +124,40 @@ app.use("/api/tools/*", apiBodyLimit);
 app.use("/api/chat/*", apiBodyLimit);
 app.use("/api/chat", apiBodyLimit);
 app.use("/api/llama/*", apiBodyLimit);
+const STATEMENT_UPLOAD_LIMIT_BYTES = 25 * 1024 * 1024;
+const uploadBodyLimit = bodyLimit({
+  maxSize: STATEMENT_UPLOAD_LIMIT_BYTES,
+  onError: (c) =>
+    c.json(
+      {
+        ok: false,
+        error: "payload_too_large",
+        message: "Upload exceeds the 25 MB request limit. Try uploading fewer files at once.",
+      },
+      413,
+    ),
+});
+
 app.use("/api/undo", apiBodyLimit);
 app.use("/api/custom-page/*", apiBodyLimit);
+app.use("/api/diagnostics/*", apiBodyLimit);
+app.use("/api/backup/*", apiBodyLimit);
+app.use("/api/statements/*", uploadBodyLimit);
 
 app.route("/api/tools", toolsRouter());
 app.route("/api/chat", chatRouter());
 app.route("/api/llama", llamaRouter());
 app.route("/api/undo", undoRouter());
 app.route("/api/custom-page/status", customPageStatusRouter());
+app.route("/api/statements", statementsRouter());
+app.route("/api/backup", backupRouter());
+app.route(
+  "/api/diagnostics",
+  diagnosticsRouter({
+    getLlamaStatus: getSharedLlamaStatus,
+    restartLlama: restartSharedLlama,
+  }),
+);
 
 const port = Number(process.env.PORT ?? 3000);
 // Bind to loopback only. This is a local-first single-user app — there's no
@@ -130,6 +168,7 @@ const hostname = process.env.HOST ?? "127.0.0.1";
 const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   // eslint-disable-next-line no-console
   console.log(`[budgetkit-api] listening on http://${hostname}:${info.port}`);
+  appendDiagnosticLog("api", "info", `listening on http://${hostname}:${info.port} (schema v${SCHEMA_VERSION})`);
 
   // Auto-launch the local inference server with the selected/default model
   // (sticky last-used, else the largest GGUF present). Fire-and-forget +
@@ -140,14 +179,20 @@ const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   void autoStartLlama()
     .then((r) => {
       // eslint-disable-next-line no-console
-      if (r.started) console.log(`[budgetkit-api] auto-started llama-server (model=${r.model})`);
-      else console.warn(`[budgetkit-api] llama-server not auto-started: ${r.reason}`);
+      if (r.started) {
+        console.log(`[budgetkit-api] auto-started llama-server (model=${r.model})`);
+        appendDiagnosticLog("api", "info", `auto-started llama-server (model=${r.model})`);
+      } else {
+        console.warn(`[budgetkit-api] llama-server not auto-started: ${r.reason}`);
+        appendDiagnosticLog("api", "info", `llama-server not auto-started: ${r.reason}`);
+      }
     })
     .catch((err) => {
       // autoStartLlama already swallows its own errors; this is belt-and-
       // suspenders so an unexpected rejection can't crash the process.
       // eslint-disable-next-line no-console
       console.warn(`[budgetkit-api] auto-start error (non-fatal): ${(err as Error).message}`);
+      appendDiagnosticLog("api", "warn", `auto-start error: ${(err as Error).message}`);
     });
 });
 
@@ -176,6 +221,7 @@ function shutdown(reason: string, exitCode: number): void {
   shuttingDown = true;
   // eslint-disable-next-line no-console
   console.log(`[budgetkit-api] ${reason} — shutting down (releasing llama-server child + HTTP listener)`);
+  appendDiagnosticLog("api", exitCode === 0 ? "info" : "error", `shutdown reason=${reason} code=${exitCode}`);
   try {
     killSharedLlamaSync();
   } catch {
@@ -195,7 +241,14 @@ process.on("uncaughtException", (err) => {
   // interpose to reap the child first.
   // eslint-disable-next-line no-console
   console.error("[budgetkit-api] uncaughtException:", err);
+  appendDiagnosticLog("api", "error", `uncaughtException: ${err.message}`);
   shutdown("uncaughtException", 1);
+});
+process.on("unhandledRejection", (reason) => {
+  const msg = reason instanceof Error ? reason.message : String(reason);
+  // eslint-disable-next-line no-console
+  console.error("[budgetkit-api] unhandledRejection:", reason);
+  appendDiagnosticLog("api", "error", `unhandledRejection: ${msg}`);
 });
 process.on("beforeExit", () => shutdown("beforeExit", 0));
 process.on("exit", () => {

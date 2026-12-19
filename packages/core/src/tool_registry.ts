@@ -194,6 +194,8 @@ export interface TaxRepo {
     ficaSsRate: number;
     ficaMedicareRate: number;
     retirementEffectiveTaxRate: number;
+    stateTaxMode?: "ca" | "none" | "flat";
+    flatStateTaxRate?: number;
   };
   /** Partial upsert of a workspace's tax_settings row.
    *
@@ -214,6 +216,8 @@ export interface TaxRepo {
     ficaSsRate?: number;
     ficaMedicareRate?: number;
     retirementEffectiveTaxRate?: number;
+    stateTaxMode?: "ca" | "none" | "flat";
+    flatStateTaxRate?: number;
   }): { saved: boolean; created: boolean };
 }
 

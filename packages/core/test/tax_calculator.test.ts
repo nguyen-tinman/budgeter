@@ -233,4 +233,22 @@ describe("takeHome (the headline computation)", () => {
     expect(t.effectiveTaxRate).toBeGreaterThan(0.25);
     expect(t.effectiveTaxRate).toBeLessThan(0.55);
   });
+
+  it("supports stateTaxMode 'none' (0 state tax, 0 CA SDI) and 'flat' (flat rate, 0 CA SDI)", () => {
+    const noState = takeHome({
+      primary: { grossAnnualDollars: 100_000, pretax401kDollars: 10_000, pretaxHealthDollars: 0 },
+      settings: { ...DEFAULT_SETTINGS_SINGLE, stateTaxMode: "none" },
+      tables: TABLES_2025,
+    });
+    expect(noState.caTaxDollars).toBe(0);
+    expect(noState.caSdiDollars).toBe(0);
+
+    const flat5 = takeHome({
+      primary: { grossAnnualDollars: 100_000, pretax401kDollars: 10_000, pretaxHealthDollars: 0 },
+      settings: { ...DEFAULT_SETTINGS_SINGLE, stateTaxMode: "flat", flatStateTaxRate: 0.05 },
+      tables: TABLES_2025,
+    });
+    expect(flat5.caTaxDollars).toBe(4_500); // 5% of ($100k - $10k pretax)
+    expect(flat5.caSdiDollars).toBe(0);
+  });
 });

@@ -4,6 +4,7 @@
 
 export type Filing = "single" | "mfj";
 export type Jurisdiction = "federal" | "ca";
+export type StateTaxMode = "ca" | "none" | "flat";
 
 export interface TaxBracket {
   /** Upper bound of this bracket in dollars, or null for the top bracket. */
@@ -30,6 +31,10 @@ export interface TaxSettings {
   ficaMedicareRate: number;   // 0.0145
   /** Effective income tax rate assumed at retirement for traditional withdrawals. */
   retirementEffectiveTaxRate: number;
+  /** State tax model: California progressive brackets + CA SDI (default), none, or flat rate. */
+  stateTaxMode?: StateTaxMode;
+  /** Flat state tax rate (0..1) applied when stateTaxMode === "flat". */
+  flatStateTaxRate?: number;
 }
 
 export interface IndividualIncome {

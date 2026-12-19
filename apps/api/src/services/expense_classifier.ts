@@ -127,7 +127,7 @@ export function buildClassifierMessages(
  */
 export function matchCategory(raw: string, categoryNames: readonly string[]): string {
   const cleaned = raw
-    .replace(/<think>[\s\S]*?<\/think>/g, "")
+    .replace(/<(think|ifm\|think|ifm\|think_fast|ifm\|think_faster)>[\s\S]*?<\/\1>/gi, "")
     .trim()
     .toLowerCase();
   if (!cleaned) return FALLBACK_CATEGORY;
@@ -157,12 +157,17 @@ export async function classifyOneExpense(
   signal?: AbortSignal,
 ): Promise<{ categoryName: string; categoryId: number | null }> {
   const names = categories.map((c) => c.name);
+  // Note: do NOT pass a raw GBNF `grammar` with K2 Horizon — its Jinja
+  // template always opens an `<ifm|think*>` block, so llama-server applies the
+  // grammar inside `reasoning_content` and leaves `content` empty. Setting
+  // `reasoning_budget: 0` with `reasoning_effort: "low"` returned 5/5 exact
+  // category matches in ~60 ms/expense on K2-Horizon-3.7B Q6_K.
   const req: ChatRequest = {
     messages: buildClassifierMessages(names, expense),
     temperature: 0,
-    max_tokens: 24,
-    chat_template_kwargs: { enable_thinking: false },
-    grammar: buildCategoryGrammar(names),
+    max_tokens: 64,
+    reasoning_budget: 0,
+    chat_template_kwargs: { reasoning_effort: "low" },
   };
   const res = await client.chat(req, signal);
   const raw = res.choices[0]?.message?.content ?? "";

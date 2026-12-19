@@ -54,6 +54,8 @@ export type ToolName =
   | "auto_categorize_expenses"
   | "dedupe_expenses"
   | "list_tax_tables"
+  | "get_tax_settings"
+  | "update_tax_settings"
   | "fetch_tax_source_by_year"
   | "import_tax_table"
   // Custom page (Section VI). `query_transactions`/`get_custom_page`/
@@ -291,6 +293,37 @@ export interface TaxTablesResult {
   years: number[];
 }
 
+export type StateTaxMode = "ca" | "none" | "flat";
+
+export interface WorkspaceTaxSettings {
+  filing: "single" | "mfj";
+  taxYear: number;
+  caSdiRate: number;
+  ssWageBaseDollars: number;
+  ficaSsRate: number;
+  ficaMedicareRate: number;
+  retirementEffectiveTaxRate: number;
+  stateTaxMode?: StateTaxMode;
+  flatStateTaxRate?: number;
+}
+
+export interface StatementUploadResult {
+  ok: boolean;
+  saved: Array<{ fileName: string; sizeBytes: number; duplicate: boolean }>;
+  rejected: Array<{ fileName: string; reason: string }>;
+  message?: string;
+}
+
+export interface BackupExportResult {
+  ok: boolean;
+  fileName?: string;
+  sizeBytes?: number;
+  exportedAt?: string;
+  sha256?: string;
+  schemaVersion?: number;
+  error?: string;
+}
+
 /** One undo point: the state captured just before a user turn ran. */
 export interface UndoSnapshot {
   id: string;
@@ -328,6 +361,54 @@ export interface LlamaStatus {
    *  its own — currently only "no CPU-capable model is downloaded". Rendered as
    *  a button on the Setup page rather than left as a stderr tail. */
   action: LlamaAction | null;
+  ctxSize?: number | null;
+}
+
+export type DiagnosticSeverity = "ok" | "warn" | "error";
+
+export type DiagnosticRepairAction =
+  | "create-folders"
+  | "reset-setup"
+  | "restart-llama"
+  | "check-db";
+
+export interface DiagnosticCheck {
+  id: string;
+  label: string;
+  status: DiagnosticSeverity;
+  summary: string;
+  fix?: string;
+  repairAction?: DiagnosticRepairAction;
+}
+
+export interface DiagnosticLogEntry {
+  ts: string;
+  source: string;
+  level: "info" | "warn" | "error";
+  message: string;
+}
+
+export interface DiagnosticsReport {
+  generatedAt: string;
+  overall: DiagnosticSeverity;
+  system: {
+    platform: string;
+    release: string;
+    arch: string;
+    nodeVersion: string;
+    cpuCount: number;
+    totalRamBytes: number;
+    freeRamBytes: number;
+    freeDiskBytes: number | null;
+  };
+  gpu: { name: string; totalMiB: number; freeMiB: number } | null;
+  llamaBuild: number | null;
+  minLlamaBuild: number;
+  schemaVersion: number;
+  checks: DiagnosticCheck[];
+  issues: DiagnosticCheck[];
+  logs: DiagnosticLogEntry[];
+  reportText: string;
 }
 
 export interface LlamaAction {
@@ -475,6 +556,16 @@ export interface CatalogueCandidate {
   feeKind?: "amex_gold_range" | "amex_plat_range" | "other_high_value";
 }
 
+export interface AiParseSuggestion {
+  path: string;
+  relativePath: string;
+  fileName: string;
+  reason: "best_effort" | "no_transactions" | "unsupported_format" | "parse_error";
+  extractedCount: number;
+  message: string;
+  promptCommand: string;
+}
+
 export interface CatalogueResult {
   summary: {
     totalTxns: number;
@@ -492,6 +583,7 @@ export interface CatalogueResult {
   }>;
   parsedFiles: number;
   parseErrors: Array<{ path: string; error: string }>;
+  aiParseSuggestions?: AiParseSuggestion[];
   committedIds?: number[];
   /** Accepted candidates NOT written because an identical budget item
    *  (label/amount/frequency/spend date) already exists. */
@@ -755,6 +847,32 @@ export const api = {
    *  tax-table dropdowns (year / jurisdiction / filing) and the bracket
    *  table — there is no hardcoded bracket copy in the UI. */
   listTaxTables: () => invoke<TaxTablesResult>("list_tax_tables"),
+  getTaxSettings: (workspaceId: number) =>
+    invoke<WorkspaceTaxSettings>("get_tax_settings", { workspaceId }),
+  updateTaxSettings: (input: {
+    workspaceId: number;
+    filing?: "single" | "mfj";
+    taxYear?: number;
+    stateTaxMode?: StateTaxMode;
+    flatStateTaxRate?: number;
+  }) => invoke<{ saved: boolean; created: boolean }>("update_tax_settings", input),
+
+  async uploadStatements(files: FileList | File[]): Promise<StatementUploadResult> {
+    const fd = new FormData();
+    for (const f of Array.from(files)) fd.append("files", f, f.name);
+    const res = await fetch("/api/statements/upload", { method: "POST", body: fd });
+    const body = (await res.json().catch(() => ({}))) as StatementUploadResult;
+    if (!res.ok && body.ok !== false) {
+      throw new ApiError(body.message ?? `Upload failed (HTTP ${res.status})`, res.status, body);
+    }
+    return body;
+  },
+
+  backup: {
+    downloadUrl: "/api/backup/download",
+    exportSnapshot: (): Promise<BackupExportResult> =>
+      fetch("/api/backup/export", { method: "POST" }).then((r) => r.json() as Promise<BackupExportResult>),
+  },
 
   /** Read the assistant-authored /custom page definition. `includeGuide` is
    *  never set from the UI — the authoring guide is for the model. */
@@ -832,7 +950,7 @@ export const api = {
         body: JSON.stringify(opts ?? {}),
       }).then((r) => r.json()),
     /** Kick off the download pipeline. `model` is a registry id (e.g.
-     *  "qwen3.5-4b"); the server resolves it to a trusted URL. */
+     *  "k2-horizon-3.7b"); the server resolves it to a trusted URL. */
     setupStart: (opts?: { model?: string }) =>
       fetch("/api/llama/setup", {
         method: "POST",
@@ -852,6 +970,16 @@ export const api = {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(opts ?? {}),
       }).then((r) => r.json()),
+  },
+
+  diagnostics: {
+    get: () => fetch("/api/diagnostics").then((r) => r.json() as Promise<DiagnosticsReport>),
+    repair: (action: DiagnosticRepairAction) =>
+      fetch("/api/diagnostics/repair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action }),
+      }).then((r) => r.json() as Promise<{ ok: boolean; action: DiagnosticRepairAction; message: string }>),
   },
 
   chat: {
@@ -1049,6 +1177,69 @@ export const api = {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       }).then((r) => r.json()),
+
+    /**
+     * The `/parse <file>` AI statement parser. Streams extraction progress over
+     * SSE from POST /api/chat/parse and returns reviewable expense proposals
+     * without writing anything to the database until `parseApply()` is called.
+     */
+    parseStream: async (
+      opts: { workspaceId: number; statementPath: string },
+      handlers: {
+        onDelta?: (text: string) => void;
+        onDone?: (final: ChatParseResponse) => void;
+        onError?: (err: ChatParseResponse) => void;
+      },
+      signal?: AbortSignal,
+    ): Promise<void> => {
+      const res = await fetch("/api/chat/parse", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "text/event-stream" },
+        body: JSON.stringify({
+          workspaceId: opts.workspaceId,
+          statementPath: opts.statementPath,
+        }),
+        signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new ApiError(`chat parse failed: ${res.status}`, res.status, null);
+      }
+      await consumeSse(res, (event, data) => {
+        let parsed: unknown = {};
+        try {
+          parsed = JSON.parse(data);
+        } catch {
+          return;
+        }
+        if (event === "delta") handlers.onDelta?.((parsed as { text: string }).text ?? "");
+        else if (event === "done") handlers.onDone?.(parsed as ChatParseResponse);
+        else if (event === "error") handlers.onError?.(parsed as ChatParseResponse);
+      });
+    },
+
+    /** Commit user-approved proposals from `/parse` into the active workspace. */
+    parseApply: (body: {
+      workspaceId: number;
+      relativePath?: string;
+      proposals: Array<{
+        label: string;
+        amountDollars: number;
+        frequency: string;
+        categoryId: number | null;
+        spendDate: string | null;
+      }>;
+    }): Promise<{
+      ok: boolean;
+      added?: number;
+      skippedDuplicates?: number;
+      affectedResources?: string[];
+      message?: string;
+    }> =>
+      fetch("/api/chat/parse/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }).then((r) => r.json()),
     /** Discard the stored transcript. Backs "New chat" and /clear — the only
      *  two things that throw the conversation away. */
     clear: () =>
@@ -1112,6 +1303,33 @@ export interface ChatClassifyResponse {
   recommendations?: ClassifyRecommendation[];
   workspaceId?: number;
   /** Present on `error`. */
+  error?: string;
+  message?: string;
+}
+
+/** One proposed expense extracted by `/parse` for user review before import. */
+export interface AiParsedProposal {
+  id: string;
+  label: string;
+  amountDollars: number;
+  frequency: "weekly" | "biweekly" | "monthly" | "quarterly" | "annually" | "one_time";
+  categoryName: string;
+  categoryId: number | null;
+  spendDate: string | null;
+  occurrences: number;
+  sourceAccount: string;
+}
+
+/** Terminal `done`/`error` payload from the `/parse` SSE stream. */
+export interface ChatParseResponse {
+  ok: boolean;
+  fileName?: string;
+  relativePath?: string;
+  totalTxns?: number;
+  chunksProcessed?: number;
+  totalChunks?: number;
+  proposals?: AiParsedProposal[];
+  workspaceId?: number;
   error?: string;
   message?: string;
 }

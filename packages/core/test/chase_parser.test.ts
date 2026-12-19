@@ -196,6 +196,42 @@ describe("parseChaseLines — full prose-header integration", () => {
     expect(r.txns[0]!.postedDate).toBe("2025-04-25");
     expect(r.txns[1]!.postedDate).toBe("2025-05-18");
   });
+
+  it("extracts Opening/Closing Date range headers, skips balance noise, and handles CR/parenthesized credits", () => {
+    const lines = [
+      "Opening/Closing Date 12/15/25 - 01/14/26",
+      "12/15 Opening Balance $500.00",
+      "12/20 COFFEE SHOP $5.50",
+      "01/04 REFUND MERCHANT ($12.00)",
+      "01/08 PAYMENT THANK YOU 100.00 CR",
+      "01/14 Ending Balance $393.50",
+    ];
+    const r = parseChaseLines(lines);
+    expect(r.txns).toHaveLength(3);
+    expect(r.txns[0]!.postedDate).toBe("2025-12-20");
+    expect(r.txns[0]!.amountDollars).toBe(-5.5);
+    expect(r.txns[1]!.postedDate).toBe("2026-01-04");
+    expect(r.txns[1]!.amountDollars).toBe(12);
+    expect(r.txns[2]!.postedDate).toBe("2026-01-08");
+    expect(r.txns[2]!.amountDollars).toBe(100);
+  });
+
+  it("falls back to best-effort scan for non-Chase PDF date formats and flags bestEffort", () => {
+    const lines = [
+      "Statement Period: 01/01/2026 - 01/31/2026",
+      "Jan 05 REGIONAL GROCERS $64.20",
+      "2026-01-12 STREAMING PLUS $14.99",
+      "Jan 31 Ending Balance $79.19",
+    ];
+    const r = parseChaseLines(lines);
+    expect(r.bestEffort).toBe(true);
+    expect(r.txns).toHaveLength(2);
+    expect(r.txns[0]!.postedDate).toBe("2026-01-05");
+    expect(r.txns[0]!.amountDollars).toBe(-64.2);
+    expect(r.txns[1]!.postedDate).toBe("2026-01-12");
+    expect(r.txns[1]!.amountDollars).toBe(-14.99);
+    expect(r.warnings[0]).toMatch(/best-effort/i);
+  });
 });
 
 // Integration: parse a real Chase PDF off disk. Skipped if statements/chase/

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
+
   interface Props {
     value: string;
     onCommit: (next: string) => void;
@@ -50,7 +52,11 @@
     type="button"
     class="bk-cell-edit"
     aria-label={`Edit ${ariaLabel}`}
+    title="Click to edit"
     data-testid={testid}
     onclick={() => (editing = true)}
-  >{display ?? value}</button>
+  >
+    <span>{display ?? value}</span>
+    <span class="bk-cell-edit-icon" aria-hidden="true"><Icon name="edit" size={11} /></span>
+  </button>
 {/if}

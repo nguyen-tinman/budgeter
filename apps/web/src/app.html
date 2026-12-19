@@ -4,6 +4,15 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>BudgetKit</title>
+    <script>
+      try {
+        var raw = localStorage.getItem("budgetkit.editorial.prefs.v1");
+        var prefs = raw ? JSON.parse(raw) : null;
+        var theme = prefs && prefs.theme === "light" ? "light" : "dark";
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+      } catch (e) {}
+    </script>
     %sveltekit.head%
   </head>
   <body data-sveltekit-preload-data="hover">

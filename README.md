@@ -58,10 +58,10 @@ automatically on first run — there is nothing to migrate by hand.
 ## The AI assistant (optional)
 
 The in-app assistant talks to a local [llama.cpp](https://github.com/ggml-org/llama.cpp)
-server running a small Qwen model — nothing is sent to the cloud. It is **not required** to
-use BudgetKit. To enable it, open the **Setup** page in the app and use the one-click
-download to fetch the llama.cpp binary and a model (≈1.3–3 GB). Until then, the chat panel
-simply reports that the assistant is offline and every other feature works normally.
+server (build `b11454+`) running **K2 Horizon 3.7B** (bartowski imatrix `Q6_K`) — nothing is sent to the cloud.
+It is **not required** to use BudgetKit. To enable it, open the **Setup** page in the app and
+use the one-click download to fetch the latest llama.cpp binary and model (≈4.4 GB). Until then,
+the chat panel simply reports that the assistant is offline and every other feature works normally.
 
 ## Configuration (optional)
 

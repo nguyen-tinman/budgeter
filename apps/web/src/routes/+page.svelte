@@ -299,13 +299,13 @@
       </div>
       <div>
         <div class="bk-eyebrow" style="margin-bottom: 8px">What's in the river</div>
-        <p class="bk-text" style="font-size: 14px; line-height: 1.55; color: var(--text-2)">
+        <p class="bk-text" style="font-size: calc(14px * var(--font-scale, 1)); line-height: 1.55; color: var(--text-2)">
           {incomes.length === 0
             ? "No incomes recorded yet."
             : `${incomes.length} income line${incomes.length === 1 ? "" : "s"} feed this budget`}{#if incomes.filter((i) => i.taxStatus === "pretax").length > 0}, including pretax buckets<FootnoteRef topic="pretax" n={FN["pretax"]} onopen={openFootnote} />{/if}.
           {#if ws.list.length > 1}Switch via the workspace picker to model a move or a raise without disturbing this ledger.{/if}
         </p>
-        <p class="bk-text" style="font-size: 14px; line-height: 1.55; color: var(--text-2); margin-top: 8px">
+        <p class="bk-text" style="font-size: calc(14px * var(--font-scale, 1)); line-height: 1.55; color: var(--text-2); margin-top: 8px">
           {#if expenses.length === 0}
             No expense lines yet. <a href="/budget" style="color: var(--accent)">Add some</a> to see your full cash-flow river.
           {:else}
@@ -317,36 +317,119 @@
     </div>
 
     <div class="ed-money-grid">
-      <div class="ed-money-cell">
-        <div class="ed-money-label">
-          Take-home<FootnoteRef topic="take-home" n={FN["take-home"]} onopen={openFootnote} />
+      {#if !takeHome}
+        <div
+          class="ed-money-cell bk-cell-needed"
+          role="button"
+          tabindex="0"
+          data-testid="card-wrap-takehome"
+          onclick={() => setModal("guide-incomes")}
+          onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setModal("guide-incomes"); } }}
+        >
+          <div class="ed-money-label">
+            Take-home<FootnoteRef topic="take-home" n={FN["take-home"]} onopen={openFootnote} />
+            <span class="bk-tag-needed">req</span>
+          </div>
+          <div class="ed-money-val" data-testid="card-monthly-takehome">—</div>
+          <div class="ed-money-sub" style="color: var(--negative)">missing income</div>
+          <div class="bk-guide-hint needed">Click to see where to fill →</div>
         </div>
-        <div class="ed-money-val" data-testid="card-monthly-takehome">{takeHome ? formatDollarsWhole(monthlyTakeHome) : "—"}</div>
-        <div class="ed-money-sub">
-          {takeHome ? `${(takeHome.effectiveTaxRate * 100).toFixed(1)}% effective rate` : "add a taxed income"}{#if takeHome}<FootnoteRef topic="effective-rate" n={FN["effective-rate"]} onopen={openFootnote} />{/if}
+      {:else}
+        <div class="ed-money-cell" data-testid="card-wrap-takehome">
+          <div class="ed-money-label">
+            Take-home<FootnoteRef topic="take-home" n={FN["take-home"]} onopen={openFootnote} />
+          </div>
+          <div class="ed-money-val" data-testid="card-monthly-takehome">{formatDollarsWhole(monthlyTakeHome)}</div>
+          <div class="ed-money-sub">
+            {(takeHome.effectiveTaxRate * 100).toFixed(1)}% effective rate<FootnoteRef topic="effective-rate" n={FN["effective-rate"]} onopen={openFootnote} />
+          </div>
         </div>
-      </div>
-      <div class="ed-money-cell">
-        <div class="ed-money-label">
-          Expenses<FootnoteRef topic="monthly-expenses" n={FN["monthly-expenses"]} onopen={openFootnote} />
+      {/if}
+
+      {#if expenses.length === 0}
+        <div
+          class="ed-money-cell bk-cell-needed"
+          role="button"
+          tabindex="0"
+          data-testid="card-wrap-expenses"
+          onclick={() => setModal("guide-expenses")}
+          onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setModal("guide-expenses"); } }}
+        >
+          <div class="ed-money-label">
+            Expenses<FootnoteRef topic="monthly-expenses" n={FN["monthly-expenses"]} onopen={openFootnote} />
+            <span class="bk-tag-needed">req</span>
+          </div>
+          <div class="ed-money-val" data-testid="card-monthly-expenses">{formatDollarsWhole(monthlyExp)}</div>
+          <div class="ed-money-sub" style="color: var(--negative)">no expenses yet</div>
+          <div class="bk-guide-hint needed">Click to see where to fill →</div>
         </div>
-        <div class="ed-money-val" data-testid="card-monthly-expenses">{formatDollarsWhole(monthlyExp)}</div>
-        <div class="ed-money-sub">across {expenses.length} lines</div>
-      </div>
-      <div class="ed-money-cell {monthlyRemaining >= 0 ? 'ed-pos' : 'ed-neg'}">
-        <div class="ed-money-label">
-          Remaining<FootnoteRef topic="monthly-remaining" n={FN["monthly-remaining"]} onopen={openFootnote} />
+      {:else}
+        <div class="ed-money-cell" data-testid="card-wrap-expenses">
+          <div class="ed-money-label">
+            Expenses<FootnoteRef topic="monthly-expenses" n={FN["monthly-expenses"]} onopen={openFootnote} />
+          </div>
+          <div class="ed-money-val" data-testid="card-monthly-expenses">{formatDollarsWhole(monthlyExp)}</div>
+          <div class="ed-money-sub">across {expenses.length} lines</div>
         </div>
-        <div class="ed-money-val" data-testid="card-monthly-remaining">{takeHome ? formatDollarsWhole(monthlyRemaining) : "—"}</div>
-        <div class="ed-money-sub">per calendar month</div>
-      </div>
-      <div class="ed-money-cell">
-        <div class="ed-money-label">
-          Net worth (savings)<FootnoteRef topic="net-worth" n={FN["net-worth"]} onopen={openFootnote} />
+      {/if}
+
+      {#if !takeHome || expenses.length === 0}
+        <div
+          class="ed-money-cell bk-cell-needed {monthlyRemaining >= 0 ? 'ed-pos' : 'ed-neg'}"
+          role="button"
+          tabindex="0"
+          data-testid="card-wrap-remaining"
+          onclick={() => setModal(!takeHome ? "guide-incomes" : "guide-expenses")}
+          onkeydown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setModal(!takeHome ? "guide-incomes" : "guide-expenses");
+            }
+          }}
+        >
+          <div class="ed-money-label">
+            Remaining<FootnoteRef topic="monthly-remaining" n={FN["monthly-remaining"]} onopen={openFootnote} />
+          </div>
+          <div class="ed-money-val" data-testid="card-monthly-remaining">{takeHome ? formatDollarsWhole(monthlyRemaining) : "—"}</div>
+          <div class="ed-money-sub">per calendar month</div>
+          <div class="bk-guide-hint needed">{!takeHome ? "Needs income first →" : "Needs expenses →"}</div>
         </div>
-        <div class="ed-money-val">{formatDollarsWhole(totalSavingsBalance)}</div>
-        <div class="ed-money-sub">{savings.length} account{savings.length === 1 ? "" : "s"}</div>
-      </div>
+      {:else}
+        <div class="ed-money-cell {monthlyRemaining >= 0 ? 'ed-pos' : 'ed-neg'}" data-testid="card-wrap-remaining">
+          <div class="ed-money-label">
+            Remaining<FootnoteRef topic="monthly-remaining" n={FN["monthly-remaining"]} onopen={openFootnote} />
+          </div>
+          <div class="ed-money-val" data-testid="card-monthly-remaining">{formatDollarsWhole(monthlyRemaining)}</div>
+          <div class="ed-money-sub">per calendar month</div>
+        </div>
+      {/if}
+
+      {#if savings.length === 0}
+        <div
+          class="ed-money-cell bk-cell-recommended"
+          role="button"
+          tabindex="0"
+          data-testid="card-wrap-savings"
+          onclick={() => setModal("guide-savings")}
+          onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setModal("guide-savings"); } }}
+        >
+          <div class="ed-money-label">
+            Net worth (savings)<FootnoteRef topic="net-worth" n={FN["net-worth"]} onopen={openFootnote} />
+            <span class="bk-tag-recommended">rec</span>
+          </div>
+          <div class="ed-money-val">{formatDollarsWhole(totalSavingsBalance)}</div>
+          <div class="ed-money-sub" style="color: var(--warning)">no accounts yet</div>
+          <div class="bk-guide-hint recommended">Click to see where to fill →</div>
+        </div>
+      {:else}
+        <div class="ed-money-cell" data-testid="card-wrap-savings">
+          <div class="ed-money-label">
+            Net worth (savings)<FootnoteRef topic="net-worth" n={FN["net-worth"]} onopen={openFootnote} />
+          </div>
+          <div class="ed-money-val">{formatDollarsWhole(totalSavingsBalance)}</div>
+          <div class="ed-money-sub">{savings.length} account{savings.length === 1 ? "" : "s"}</div>
+        </div>
+      {/if}
     </div>
 
     <EdSection
@@ -364,8 +447,8 @@
               <div class="bk-eyebrow">
                 Monthly<FootnoteRef topic="monthly-expenses" n={FN["monthly-expenses"]} onopen={openFootnote} />
               </div>
-              <div class="bk-big-num ed-serif" style="font-size: 36px">{formatDollarsWhole(monthlyExp)}</div>
-              <div class="bk-text-3" style="font-size: 12px">{expenses.length} expense lines</div>
+              <div class="bk-big-num ed-serif" style="font-size: calc(36px * var(--font-scale, 1))">{formatDollarsWhole(monthlyExp)}</div>
+              <div class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1))">{expenses.length} expense lines</div>
             </div>
           </div>
           <div>
@@ -418,17 +501,17 @@
                   {#if cat}<span class="bk-cat-dot" style:background={cat.color}></span>{/if}
                   {e.label}
                 </span>
-                <span class="bk-text-3" style="font-size: 12px; white-space: nowrap">{e.frequency}</span>
+                <span class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); white-space: nowrap">{e.frequency}</span>
                 <span class="ed-bar-val">{formatDollars(monthly)}<span class="bk-text-3">/mo</span></span>
               </div>
             {/each}
             {#if fixedExpenses.length > 8}
-              <p class="bk-text-3" style="font-size: 12px; margin-top: 8px">
+              <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 8px">
                 +{fixedExpenses.length - 8} more lines in <a href="/budget" style="color: var(--accent)">Budget</a>
               </p>
             {/if}
           </div>
-          <p class="bk-text-3" style="font-size: 12px; margin-top: 12px">
+          <p class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); margin-top: 12px">
             {fixedExpenses.length} recurring line{fixedExpenses.length === 1 ? "" : "s"} ·
             {formatDollarsWhole(fixedExpenses.reduce((s, e) => s + freqToMonthlyDollars(e.amountDollars, e.frequency), 0))}/mo ·
             <a href="/library" style="color: var(--accent)">Import statements</a> to seed more lines automatically.
@@ -447,7 +530,7 @@
           {#each river as r (r.name)}
             <div class="ed-river-row">
               <div class="bk-stack" data-gap="6">
-                <div style="font-family: var(--font-display); font-size: 15px">
+                <div style="font-family: var(--font-display); font-size: calc(15px * var(--font-scale, 1))">
                   {r.name}<FootnoteRef topic={r.topic} n={FN[r.topic]} onopen={openFootnote} />
                 </div>
                 <div class="ed-river-bar {r.tone}">
@@ -456,7 +539,7 @@
               </div>
               <span
                 class="bk-num"
-                style="font-size: 15px; min-width: 120px; text-align: right"
+                style="font-size: calc(15px * var(--font-scale, 1)); min-width: 120px; text-align: right"
                 style:color={r.value < 0 ? "var(--negative)" : "var(--positive)"}
               >{formatDollarsWhole(r.value, { withSign: true })}</span>
             </div>
@@ -474,7 +557,7 @@
             <div style="flex: 1">
               <div style="display: flex; justify-content: space-between">
                 <span class="ed-goal-name">{g.name}</span>
-                <span class="bk-num" style="font-size: 14px">
+                <span class="bk-num" style="font-size: calc(14px * var(--font-scale, 1))">
                   {formatDollarsWhole(g.current)}<span class="bk-text-3"> / {formatDollarsWhole(g.target)}</span>
                 </span>
               </div>

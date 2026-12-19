@@ -13,6 +13,7 @@ import { cpus } from "node:os";
 import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLlamaClient, type LlamaClient } from "./llama_client.js";
+import { appendDiagnosticLog } from "./diag_log.js";
 
 /**
  * Find the BudgetKit project root by walking up from this source file until
@@ -64,6 +65,35 @@ export function findInstalledLlamaServer(): string | null {
   return null;
 }
 
+/** Minimum mainline llama.cpp build that supports K2 Horizon (dense + MoVA,
+ *  architecture, chat template, and Windows-safe unicode pre-tokenizer regex —
+ *  merged in PR #29535 / build b11454). */
+export const MIN_LLAMA_BUILD = 11454;
+
+/** Parse the numeric build number from `llama-server --version` output.
+ *  Handles both historical formats:
+ *    - `version: 9354 (9777256c3)`
+ *    - `version: 0.1.0-dev (build 10423, commit a94d563ed)` */
+export function parseLlamaBuild(versionOutput: string): number | null {
+  const m = /\bbuild\s+(\d+)\b/i.exec(versionOutput) ?? /\bversion:\s*(\d+)\b/i.exec(versionOutput);
+  return m ? Number.parseInt(m[1]!, 10) : null;
+}
+
+/** Query the installed llama-server binary for its numeric build number. */
+export function installedLlamaBuild(binPath = findInstalledLlamaServer()): number | null {
+  if (!binPath) return null;
+  try {
+    const res = spawnSync(binPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 5_000,
+      windowsHide: true,
+    });
+    return parseLlamaBuild(`${res.stdout ?? ""}\n${res.stderr ?? ""}`);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Registry of selectable local models. Each entry is a logical model the user
  * can download + run. `id` is the stable key persisted as last-used (see the
@@ -72,9 +102,11 @@ export function findInstalledLlamaServer(): string | null {
  * streams from; `sizeRank` orders models smallest→largest so default selection
  * can prefer the larger ("smarter") model when more than one is present.
  *
- * The 2B is the default/smaller bundled model. The 4B is the heavier "smarter"
- * option — same 128k context, fully GPU-offloaded (nGpuLayers:99), relying on
- * the launcher's Vulkan→CPU fallback if VRAM can't hold it.
+ * The default bundled model is K2-Horizon-3.7B (bartowski imatrix Q6_K), a
+ * dense 3.7B reasoning/tool-use model with a native 512K context window. It
+ * does not ship MTP draft heads, and K2-Horizon-0.9B uses a different vocab
+ * size (64,256 vs 250,624) so llama.cpp cannot use it as a draft model either;
+ * `specType` is therefore "none".
  */
 export interface ModelSpec {
   id: string;
@@ -118,38 +150,23 @@ export interface ModelSpec {
 
 export const MODEL_REGISTRY: ModelSpec[] = [
   {
-    id: "qwen3.5-2b",
-    label: "Qwen 3.5 2B",
-    fileName: "Qwen3.5-2B-Q5_K_S.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-2B-MTP-GGUF/resolve/main/Qwen3.5-2B-Q5_K_S.gguf?download=true",
+    id: "k2-horizon-3.7b",
+    label: "K2 Horizon 3.7B (Q6_K)",
+    // Unsloth has not published K2-Horizon GGUFs yet; bartowski's imatrix Q6_K
+    // (calibrated on prose + tool-use chunks with --parse-special) is used.
+    fileName: "K2-Horizon-3.7B-Q6_K.gguf",
+    url: "https://huggingface.co/bartowski/K2-Horizon-3.7B-GGUF/resolve/main/K2-Horizon-3.7B-Q6_K.gguf?download=true",
     sizeRank: 1,
-    blurb: "Default. ~1.3 GB. Fast, light on VRAM; ships MTP self-draft heads.",
-    specType: "draft-mtp",
-    vramMib: { mtp: 2750, noMtp: 2377 },
-    specDraftNMax: 8,
+    blurb:
+      "Default. ~4.4 GB. Dense 3.7B reasoning & tool-use model (bartowski imatrix Q6_K, 512K native ctx). Requires llama.cpp ≥ b11454.",
+    // Dense transformer — no packed MTP heads, and K2-Horizon-0.9B has a
+    // different vocab size (64,256 vs 250,624), so draft-simple is rejected.
+    specType: "none",
+    // Peak VRAM delta measured on RTX 5060 Ti (Vulkan, -c 98304, -ngl 99,
+    // -fa on, q8_0 KV, -b 2048, -ub 512): ~11,332 MiB above idle baseline.
+    vramMib: { mtp: 0, noMtp: 11350 },
+    specDraftNMax: 0,
     cpuCapable: true,
-  },
-  {
-    id: "qwen3.5-4b",
-    label: "Qwen 3.5 4B",
-    // Local name carries "MTP" deliberately. The MTP repo publishes the same
-    // UD-Q5_K_XL filename as the plain 4B repo, so reusing that name would let
-    // an already-downloaded NON-MTP file be detected as present and then
-    // launched with --spec-type draft-mtp against a GGUF that has no heads.
-    fileName: "Qwen3.5-4B-MTP-UD-Q5_K_XL.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF/resolve/main/Qwen3.5-4B-UD-Q5_K_XL.gguf?download=true",
-    sizeRank: 2,
-    // VRAM note, peak measured at -c 131072 on Vulkan with the default
-    // speculation and q8_0 KV: 6,183 MiB, versus 2,750 MiB for the 2B. We keep
-    // nGpuLayers:99 (full offload) and lean on the existing Vulkan→CPU
-    // fallback if the GPU can't allocate.
-    blurb: "Smarter. ~3.3 GB. Default when the GPU has room; ships MTP self-draft heads.",
-    // MTP build, same as the 2B — packed draft heads, so self-draft
-    // speculation is available on both models.
-    specType: "draft-mtp",
-    vramMib: { mtp: 6183, noMtp: 5542 },
-    specDraftNMax: 3,
-    cpuCapable: false,
   },
 ];
 
@@ -405,9 +422,23 @@ export function cpuProfileFor(profile: LlamaProfile, spec: ModelSpec): LlamaProf
     nGpuLayers: 0,
     nThreads: cpus().length,
     specType: spec.specType,
-    specDraftNMax: CPU_SPEC_DRAFT_N_MAX,
+    specDraftNMax: spec.specType === "none" ? 0 : CPU_SPEC_DRAFT_N_MAX,
   };
 }
+
+/** Context-size fallback rungs tried on GPU out-of-memory BEFORE falling back
+ *  to a smaller model or CPU. Keeping the model on GPU at 64k or 32k context
+ *  is vastly faster than dropping straight to CPU on 8–12 GB GPUs. Each rung
+ *  lowers `maxTokens` proportionally so `prompt + tools + reply <= n_ctx`. */
+export const GPU_CTX_FALLBACK_RUNGS: ReadonlyArray<{ ctxSize: number; maxTokens: number }> = [
+  { ctxSize: 65536, maxTokens: 16384 },
+  { ctxSize: 32768, maxTokens: 8192 },
+];
+
+/** Maximum context/reply caps for the CPU fallback rung so laptops with
+ *  8–16 GB RAM don't allocate a multi-GB 96k KV cache in host memory. */
+export const CPU_FALLBACK_CTX_SIZE = 32768;
+export const CPU_FALLBACK_MAX_TOKENS = 8192;
 
 /**
  * The rungs below `profile`, in the order they should be tried. Pure: presence
@@ -426,12 +457,29 @@ export function degradationLadder(
   const current = MODEL_REGISTRY.find((m) => profile.modelPath.endsWith(m.fileName));
   const onGpu = profile.nGpuLayers > 0;
   const speculating = Boolean(profile.specType && profile.specType !== "none");
+  const currentPresent = current ? isPresent(current) : true;
 
   if (onGpu && speculating) {
     steps.push({
       profile: { ...profile, specType: "none", specDraftNMax: 0 },
       label: `${current?.label ?? "the model"} without speculation`,
     });
+  }
+
+  if (onGpu && currentPresent) {
+    for (const rung of GPU_CTX_FALLBACK_RUNGS) {
+      if (rung.ctxSize >= profile.ctxSize) continue;
+      steps.push({
+        profile: {
+          ...profile,
+          specType: "none",
+          specDraftNMax: 0,
+          ctxSize: rung.ctxSize,
+          maxTokens: Math.min(profile.maxTokens, rung.maxTokens),
+        },
+        label: `${current?.label ?? "the model"} (${Math.round(rung.ctxSize / 1024)}k context)`,
+      });
+    }
   }
 
   if (onGpu && current) {
@@ -455,8 +503,13 @@ export function degradationLadder(
 
   const cpuSpec = cpuFallbackModel(isPresent);
   if (cpuSpec && !(profile.nGpuLayers === 0 && profile.modelPath.endsWith(cpuSpec.fileName))) {
+    const cpuBase = cpuProfileFor(profile, cpuSpec);
     steps.push({
-      profile: cpuProfileFor(profile, cpuSpec),
+      profile: {
+        ...cpuBase,
+        ctxSize: Math.min(cpuBase.ctxSize, CPU_FALLBACK_CTX_SIZE),
+        maxTokens: Math.min(cpuBase.maxTokens, CPU_FALLBACK_MAX_TOKENS),
+      },
       label: `${cpuSpec.label} on the CPU`,
     });
   }
@@ -503,8 +556,8 @@ export function installCpuModelAction(reason: string): LauncherAction | null {
     label: spec.label,
     message:
       `${reason} The models on this machine all need a GPU. ` +
-      `Install ${spec.label} to run the assistant on the CPU instead — slower ` +
-      `(around 24 tokens/sec), but it works with no GPU at all.`,
+      `Install ${spec.label} to run the assistant on the CPU instead — slower, ` +
+      `but it works with no GPU at all.`,
   };
 }
 
@@ -523,6 +576,12 @@ export function chooseSetupModel(gpu: GpuInfo | null): SetupModelChoice {
   const small = MODEL_REGISTRY.reduce((a, b) => (b.sizeRank < a.sizeRank ? b : a));
   if (!gpu) {
     return { modelId: small.id, reason: "No GPU detected — using the lighter model for CPU." };
+  }
+  if (large.id === small.id) {
+    return {
+      modelId: large.id,
+      reason: `Detected ${gpu.name}, ${(gpu.freeMiB / 1024).toFixed(1)} GB free — using ${large.label}.`,
+    };
   }
   if (gpu.freeMiB >= GPU_VRAM_MIB_FOR_LARGE_MODEL) {
     return {
@@ -618,6 +677,12 @@ export interface LlamaProfile {
   nGpuLayers: number;
   nThreads?: number;
   batchSize: number;
+  /** `-ub` / `--ubatch-size` (physical micro-batch). Measured on RTX 5060 Ti:
+   *  512 with `-b 2048` beats both `-b 512 -ub 512` and `-b 2048 -ub 2048`. */
+  ubatchSize?: number;
+  /** `--no-reasoning-preserve`: matches chat.ts dropping prior-turn reasoning
+   *  so earlier chain-of-thought doesn't consume the context window. */
+  noReasoningPreserve?: boolean;
   flashAttn: boolean;
   useMmap: boolean;
   useMlock: boolean;
@@ -681,12 +746,12 @@ export function buildArgs(profile: LlamaProfile): string[] {
     "-c", String(profile.ctxSize),
     "-ngl", String(profile.nGpuLayers),
     "-b", String(profile.batchSize),
+    ...(profile.ubatchSize !== undefined ? ["-ub", String(profile.ubatchSize)] : []),
     // Disable context shifting so the server never silently drops earlier
     // tokens to make room for new ones. With multi-turn chat history the
     // correct failure mode when the window is exhausted is a hard error the
     // UI can surface ("conversation is full — clear it"), not an invisible
-    // forget that breaks coherence mid-conversation. Qwen3 has no SWA-style
-    // window of its own; this is the right safety knob.
+    // forget that breaks coherence mid-conversation.
     "--no-context-shift",
     // Tool calling REQUIRES the Jinja chat-template path: without --jinja
     // llama-server uses its legacy formatter, which emits no tool_calls and
@@ -697,9 +762,10 @@ export function buildArgs(profile: LlamaProfile): string[] {
     "--jinja",
     // "auto" is today's llama-server default, pinned explicitly for the same
     // reason. think_filter.ts tolerates both reasoning shapes (inline
-    // <think> blocks and a separate reasoning_content field), so this is a
-    // stability pin rather than a behavior change.
+    // <think> / <ifm|think*> blocks and a separate reasoning_content field),
+    // so this is a stability pin rather than a behavior change.
     "--reasoning-format", "auto",
+    ...(profile.noReasoningPreserve ? ["--no-reasoning-preserve"] : []),
   ];
   if (profile.nThreads !== undefined) args.push("-t", String(profile.nThreads));
   // Newer llama.cpp requires an explicit value for -fa (on/off/auto), not
@@ -795,6 +861,12 @@ export class LlamaLauncher {
     return `http://127.0.0.1:${defaultProfile().port}`;
   }
 
+  /** Active or last-attempted launch profile (used by chat.ts to align token
+   *  limits after GPU context step-down, and by diagnostics). */
+  getActiveProfile(): LlamaProfile | null {
+    return this.profile ? { ...this.profile } : null;
+  }
+
   /** Return current status without side effects. */
   getStatus(): {
     status: LlamaStatus;
@@ -805,6 +877,7 @@ export class LlamaLauncher {
     backendMode: BackendMode;
     backendWarning: string | null;
     action: LauncherAction | null;
+    ctxSize: number | null;
   } {
     const external = Boolean(this.opts.externalUrl ?? process.env.LLAMA_SERVER_URL);
     return {
@@ -816,6 +889,7 @@ export class LlamaLauncher {
       backendMode: this.backendMode,
       backendWarning: this.backendWarning,
       action: this.action,
+      ctxSize: this.profile?.ctxSize ?? null,
     };
   }
 
@@ -859,6 +933,7 @@ export class LlamaLauncher {
     if (!bin) {
       this.status = "error";
       this.lastError = "llama-server binary not found — use the Update button to fetch one";
+      appendDiagnosticLog("llama", "error", this.lastError);
       return {
         status: "error",
         url: "",
@@ -881,11 +956,13 @@ export class LlamaLauncher {
         `close whatever is holding them (netstat -ano | findstr :${profile.port}) ` +
         `or launch with a different "port" in the profile`;
       this.profile = profile;
+      appendDiagnosticLog("llama", "error", this.lastError);
       return { status: "error", url: "", pid: null, errorTail: this.lastError };
     }
     if (freePort !== profile.port) {
       // eslint-disable-next-line no-console
       console.warn(`[llama-launcher] port ${profile.port} is busy; using ${freePort} instead`);
+      appendDiagnosticLog("llama", "warn", `port ${profile.port} busy; using ${freePort}`);
     }
     profile = { ...profile, port: freePort };
 
@@ -909,6 +986,11 @@ export class LlamaLauncher {
       this.backendMode = profile.nGpuLayers > 0 ? "vulkan" : "cpu";
       this.backendWarning = null;
       this.action = null;
+      appendDiagnosticLog(
+        "llama",
+        "info",
+        `ready backend=${this.backendMode} port=${profile.port} ctx=${profile.ctxSize} ngl=${profile.nGpuLayers}`,
+      );
       return attempt;
     }
 
@@ -954,12 +1036,18 @@ export class LlamaLauncher {
     for (const step of ladder) {
       // eslint-disable-next-line no-console
       console.warn(`[llama-launcher] ${cause} Falling back to ${step.label}.`);
+      appendDiagnosticLog("llama", "warn", `${cause} Falling back to ${step.label}.`);
       const next = await this.attemptStart(bin, step.profile);
       if (next.status !== "ready") continue;
       this.profile = step.profile;
       this.backendMode = step.profile.nGpuLayers > 0 ? "vulkan" : "cpu-fallback";
       this.backendWarning = `${cause} Running ${step.label} instead.`;
       this.action = null;
+      appendDiagnosticLog(
+        "llama",
+        "warn",
+        `fallback ready backend=${this.backendMode} ctx=${step.profile.ctxSize} label="${step.label}"`,
+      );
       return next;
     }
 
@@ -985,6 +1073,11 @@ export class LlamaLauncher {
     this.status = "starting";
     this.lastError = null;
     const args = buildArgs(profile);
+    appendDiagnosticLog(
+      "llama",
+      "info",
+      `starting port=${profile.port} ctx=${profile.ctxSize} ngl=${profile.nGpuLayers} maxTokens=${profile.maxTokens}`,
+    );
     const spawnFn = this.opts.spawnFn ?? nodeSpawn;
     const proc = spawnFn(bin, args, {
       stdio: ["ignore", "pipe", "pipe"],
@@ -1001,8 +1094,10 @@ export class LlamaLauncher {
       if (this.status !== "ready") {
         this.status = "error";
         this.lastError = `llama-server exited with code ${code}; stderr tail: ${stderrTail.slice(-512)}`;
+        appendDiagnosticLog("llama", "error", this.lastError);
       } else {
         this.status = "stopped";
+        appendDiagnosticLog("llama", "info", `llama-server exited (code=${code})`);
       }
       this.proc = null;
     });
@@ -1155,22 +1250,13 @@ export function defaultProfile(
     // resolveUrl()/status and the chat bridge. Override via the saved
     // llama_profiles row if you need a fixed different port.
     port: 8090,
-    // 128k context. The fixed prefill alone is heavy — base system
-    // instructions + workspace summary + the FULL tool registry (~5-7k tokens
-    // of name/description/input-schema serialized by Qwen's chat template every
-    // turn) — and we want generous room for long multi-turn sessions.
-    //
-    // 128k is affordable here only because qwen35 is a HYBRID: full attention
-    // runs every 4th layer (full_attention_interval=4) and the rest are SSM
-    // layers whose state is constant in context length. Only the attention
-    // layers hold a KV cache, so at 128k f16 that is 1.75 GiB on the 2B (7 such
-    // layers, incl. the MTP layer) and 4.5 GiB on the 4B (9). A dense model of
-    // the same depth would want ~16 GiB and simply would not fit. On VRAM-tight
-    // machines allocation can still fail and fall back to CPU (slow) — watch
-    // the launch log for a KV-alloc / OOM failure and dial back if so.
-    // Qwen3.5's native context (262144) comfortably exceeds 128k.
+    // 96k context. K2-Horizon-3.7B (bartowski imatrix Q6_K) is a dense
+    // 36-layer transformer (8 KV heads, 128 head_dim, 512K native ctx). Under
+    // q8_0 KV, 96k measured ~11.3 GiB above idle VRAM on RTX 5060 Ti (12.9 GiB
+    // used / 3.1 GiB free on a 16 GB card), leaving ~47k conversation tokens
+    // after subtracting the recommended 32k reply budget and ~14.5k tool prefill.
     // Must stay in sync with chat.ts CONTEXT_BUDGET_TOKENS.
-    ctxSize: 131072,
+    ctxSize: 98304,
     nGpuLayers: 99,
     // Pin to 4 host threads. When fully offloaded, llama-server only uses
     // host threads for sampling, tokenization, the small CPU prelude, and
@@ -1178,7 +1264,11 @@ export function defaultProfile(
     // is overkill on the GPU path and contends with other apps; 4 is
     // plenty for the host-side work without monopolizing cores.
     nThreads: 4,
-    batchSize: 512,
+    // Measured on RTX 5060 Ti (Vulkan, b13494): -b 2048 -ub 512 beat both
+    // -b 512 -ub 512 and -b 2048 -ub 2048 (which was 3.3x slower on prefill).
+    batchSize: 2048,
+    ubatchSize: 512,
+    noReasoningPreserve: true,
     flashAttn: true,
     // q8_0 KV cache. At 128k the cache outweighs the weights, so halving its
     // precision is the largest VRAM saving available that does not cut context:
@@ -1224,20 +1314,17 @@ export function defaultProfile(
     // so "off" is specType "none".
     specDraftNMax: speculation.specDraftNMax,
     nParallel: 1,
-    // Qwen3.5 recommended sampler settings for "precise coding" / agentic
-    // tool-calling workloads (per unsloth's published guidance).
-    //   temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, repeat_penalty=1.0
-    // These suppress the off-task wandering you see with the generic
-    // temp=0.7/top_p=0.9 defaults and keep tool-call argument JSON stable.
-    temperature: 0.6,
-    topK: 20,
+    // K2-Horizon-3.7B recommended sampler defaults (IFM README / generation_config.json):
+    //   temperature=1.0, top_p=0.95, top_k=0 (disabled), min_p=0.0, repeat_penalty=1.0.
+    temperature: 1.0,
+    topK: 0,
     topP: 0.95,
     minP: 0.0,
     repeatPenalty: 1.0,
-    // 16k reply cap (`-n`). With a 128k context window there's ample room, and
-    // long reasoning + multi-step tool-call turns benefit from the headroom.
-    // Mirrored by chat.ts REPLY_RESERVATION_TOKENS and the per-request max_tokens.
-    maxTokens: 16384,
+    // 32k reply cap (`-n`). IFM recommends >= 32,768 output tokens so
+    // K2 Horizon's reasoning trace is never truncated. Mirrored by chat.ts
+    // REPLY_RESERVATION_TOKENS and per-request max_tokens.
+    maxTokens: 32768,
   };
 }
 

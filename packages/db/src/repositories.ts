@@ -56,10 +56,10 @@ function workspaceRepo(db: DatabaseSync): WorkspaceRepo {
             `INSERT INTO tax_settings
                (workspace_id, filing_status, tax_year, ca_sdi_rate,
                 ss_wage_base_dollars, fica_ss_rate, fica_medicare_rate,
-                retirement_effective_tax_rate)
+                retirement_effective_tax_rate, state_tax_mode, flat_state_tax_rate)
              SELECT ?, t.filing_status, t.tax_year, t.ca_sdi_rate,
                     t.ss_wage_base_dollars, t.fica_ss_rate, t.fica_medicare_rate,
-                    t.retirement_effective_tax_rate
+                    t.retirement_effective_tax_rate, t.state_tax_mode, t.flat_state_tax_rate
                FROM tax_settings t
                JOIN workspaces w ON w.id = t.workspace_id
               WHERE w.kind = 'current'
@@ -149,10 +149,10 @@ function workspaceRepo(db: DatabaseSync): WorkspaceRepo {
           `INSERT INTO tax_settings
              (workspace_id, filing_status, tax_year, ca_sdi_rate,
               ss_wage_base_dollars, fica_ss_rate, fica_medicare_rate,
-              retirement_effective_tax_rate)
+              retirement_effective_tax_rate, state_tax_mode, flat_state_tax_rate)
            SELECT ?, filing_status, tax_year, ca_sdi_rate,
                   ss_wage_base_dollars, fica_ss_rate, fica_medicare_rate,
-                  retirement_effective_tax_rate
+                  retirement_effective_tax_rate, state_tax_mode, flat_state_tax_rate
              FROM tax_settings WHERE workspace_id = ?`,
         ).run(newId, srcId);
 
@@ -369,7 +369,8 @@ function taxRepo(db: DatabaseSync): TaxRepo {
           `SELECT filing_status AS filing, tax_year AS taxYear,
                   ca_sdi_rate AS caSdiRate, ss_wage_base_dollars AS ssWageBaseDollars,
                   fica_ss_rate AS ficaSsRate, fica_medicare_rate AS ficaMedicareRate,
-                  retirement_effective_tax_rate AS retirementEffectiveTaxRate
+                  retirement_effective_tax_rate AS retirementEffectiveTaxRate,
+                  state_tax_mode AS stateTaxMode, flat_state_tax_rate AS flatStateTaxRate
              FROM tax_settings WHERE workspace_id = ?`,
         )
         .get(workspaceId) as
@@ -381,6 +382,8 @@ function taxRepo(db: DatabaseSync): TaxRepo {
             ficaSsRate: number;
             ficaMedicareRate: number;
             retirementEffectiveTaxRate: number;
+            stateTaxMode: "ca" | "none" | "flat";
+            flatStateTaxRate: number;
           }
         | undefined;
       if (!row) {
@@ -404,6 +407,8 @@ function taxRepo(db: DatabaseSync): TaxRepo {
         ["fica_ss_rate", args.ficaSsRate],
         ["fica_medicare_rate", args.ficaMedicareRate],
         ["retirement_effective_tax_rate", args.retirementEffectiveTaxRate],
+        ["state_tax_mode", args.stateTaxMode],
+        ["flat_state_tax_rate", args.flatStateTaxRate],
       ];
       const supplied = cols.filter(([, v]) => v !== undefined) as Array<
         [string, string | number]

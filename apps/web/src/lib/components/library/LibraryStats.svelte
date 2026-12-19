@@ -40,7 +40,7 @@
   <div class="lib-stat">
     <div class="lib-stat-label">Parsed</div>
     <div class="lib-stat-val">
-      {parsed} <span class="bk-text-3" style="font-size: 14px; font-family: var(--font-num)">/ {total}</span>
+      {parsed} <span class="bk-text-3" style="font-size: calc(14px * var(--font-scale, 1)); font-family: var(--font-num)">/ {total}</span>
     </div>
     <div class="lib-stat-sub">{errCount} with errors</div>
   </div>
@@ -51,7 +51,7 @@
   </div>
   <div class="lib-stat">
     <div class="lib-stat-label">Last import</div>
-    <div class="lib-stat-val" style="font-size: 22px">{relTime(lastImport)}</div>
+    <div class="lib-stat-val" style="font-size: calc(22px * var(--font-scale, 1))">{relTime(lastImport)}</div>
     <div class="lib-stat-sub">{lastImport ? new Date(lastImport).toLocaleString() : "—"}</div>
   </div>
 </div>

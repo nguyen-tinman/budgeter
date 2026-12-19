@@ -110,13 +110,6 @@ describe("cpuFallbackModel", () => {
     expect(cpuFallbackModel(presentAll)?.id).toBe(small.id);
   });
 
-  it("returns null when only GPU-only models are downloaded", () => {
-    // The 4B is marked cpuCapable:false — it loads but replies would take
-    // minutes, so it is not offered as a CPU fallback.
-    expect(large.cpuCapable).toBe(false);
-    expect(cpuFallbackModel(only(large))).toBeNull();
-  });
-
   it("returns null when nothing is downloaded", () => {
     expect(cpuFallbackModel(presentNone)).toBeNull();
   });
@@ -128,59 +121,58 @@ describe("cpuProfileFor", () => {
     expect(p.nGpuLayers).toBe(0);
     expect(p.modelPath).toBe(modelPathFor(small));
     expect(p.nThreads).toBe(cpus().length);
-    // The GPU optimum for the 2B is 8, which is SLOWER than no speculation on
-    // a CPU. Carrying it over would be worse than not speculating at all.
-    expect(p.specDraftNMax).toBe(CPU_SPEC_DRAFT_N_MAX);
+    // K2 Horizon has no MTP heads, so draft length stays 0 on CPU.
     expect(p.specType).toBe(small.specType);
+    expect(p.specDraftNMax).toBe(small.specType === "none" ? 0 : CPU_SPEC_DRAFT_N_MAX);
   });
 });
 
 describe("degradationLadder", () => {
-  it("gives up speed before it gives up model quality", () => {
+  it("steps GPU context down (64k, then 32k) before dropping to CPU", () => {
     const steps = degradationLadder(gpuProfile(large), presentAll);
-    // Rung 1 keeps the model and drops speculation: same answers, ~30% slower.
-    expect(steps[0]!.profile.modelPath).toBe(modelPathFor(large));
+    expect(steps.map((s) => [s.profile.nGpuLayers, s.profile.ctxSize, s.profile.maxTokens])).toEqual([
+      [99, 65536, 16384],
+      [99, 32768, 8192],
+      [0, 32768, 8192],
+    ]);
+    expect(steps[0]!.label).toMatch(/64k context/);
+    expect(steps[1]!.label).toMatch(/32k context/);
+    expect(steps[2]!.profile.modelPath).toBe(modelPathFor(small));
+    expect(steps[2]!.label).toMatch(/on the CPU/);
+  });
+
+  it("drops speculation before context step-down and CPU when a profile is speculating", () => {
+    const specProfile: LlamaProfile = {
+      ...gpuProfile(large),
+      specType: "draft-mtp",
+      specDraftNMax: 3,
+    };
+    const steps = degradationLadder(specProfile, presentAll);
     expect(steps[0]!.profile.specType).toBe("none");
     expect(steps[0]!.profile.nGpuLayers).toBe(99);
-    // Only then does it change which model answers.
-    expect(steps[1]!.profile.modelPath).toBe(modelPathFor(small));
-    expect(steps[1]!.profile.specType).toBe(small.specType);
-    expect(steps[2]!.profile.specType).toBe("none");
-    // And the CPU is last.
-    const last = steps[steps.length - 1]!;
-    expect(last.profile.nGpuLayers).toBe(0);
-    expect(last.profile.modelPath).toBe(modelPathFor(small));
+    expect(steps[0]!.profile.ctxSize).toBe(specProfile.ctxSize);
+    expect(steps[0]!.label).toMatch(/without speculation/);
+    expect(steps[1]!.profile.ctxSize).toBe(65536);
+    expect(steps[2]!.profile.ctxSize).toBe(32768);
+    expect(steps[steps.length - 1]!.profile.nGpuLayers).toBe(0);
   });
 
-  it("skips models that are not downloaded", () => {
-    const steps = degradationLadder(gpuProfile(large), only(large));
-    // No smaller model on disk and the 4B cannot run on CPU: the only thing
-    // left to try is the 4B without speculation.
-    expect(steps).toHaveLength(1);
-    expect(steps[0]!.profile.specType).toBe("none");
-  });
-
-  it("still offers the CPU when the small model is already the one loaded", () => {
-    const steps = degradationLadder(gpuProfile(small), only(small));
-    expect(steps.map((s) => s.profile.nGpuLayers)).toEqual([99, 0]);
+  it("skips the CPU rung when no CPU-capable model is downloaded", () => {
+    const steps = degradationLadder(gpuProfile(large), presentNone);
+    expect(steps).toHaveLength(0);
   });
 
   it("does not offer the CPU rung to a profile already on the CPU", () => {
     const cpu = cpuProfileFor(gpuProfile(small), small);
     expect(degradationLadder(cpu, presentAll)).toHaveLength(0);
   });
-
-  it("labels each rung in terms the UI can show a user", () => {
-    const steps = degradationLadder(gpuProfile(large), presentAll);
-    expect(steps[0]!.label).toContain(large.label);
-    expect(steps[0]!.label).toMatch(/without speculation/);
-    expect(steps[steps.length - 1]!.label).toMatch(/on the CPU/);
-  });
 });
 
 describe("describeProfile", () => {
   it("names the tier", () => {
-    expect(describeProfile(gpuProfile(large))).toBe(`${large.label} with speculation`);
+    expect(describeProfile({ ...gpuProfile(large), specType: "draft-mtp" })).toBe(
+      `${large.label} with speculation`,
+    );
     expect(describeProfile({ ...gpuProfile(large), specType: "none" })).toBe(large.label);
     expect(describeProfile(cpuProfileFor(gpuProfile(small), small))).toBe(
       `${small.label} on the CPU`,
@@ -272,43 +264,37 @@ describe("launcher — recovery from an allocation failure", () => {
       // Anything without speculation fits.
       succeedOn: (args) => !speculates(args),
     });
-    const r = await launcher.start(gpuProfile(large));
+    const r = await launcher.start({ ...gpuProfile(large), specType: "draft-mtp", specDraftNMax: 3 });
     expect(r.status).toBe("ready");
     expect(attempts).toHaveLength(2);
 
     const st = launcher.getStatus();
-    // Still on the GPU, still the 4B — only the speed knob was given up.
     expect(st.backendMode).toBe("vulkan");
     expect(st.backendWarning).toMatch(/Not enough memory/);
     expect(st.backendWarning).toContain(large.label);
     expect(st.action).toBeNull();
-    // buildArgs omits the flag entirely rather than passing "none".
     expect(speculates(attempts[0]!)).toBe(true);
     expect(attempts[1]!).not.toContain("--spec-type");
-    // Same model file, still fully offloaded.
     expect(attempts[1]!.some((a) => a.endsWith(large.fileName))).toBe(true);
     expect(attempts[1]![attempts[1]!.indexOf("-ngl") + 1]).toBe("99");
   });
 
-  it("falls through to the smaller model when no 4B config fits", async () => {
+  it("stays on the GPU at 64k context when 96k overflows VRAM", async () => {
     const { launcher, attempts } = harness({
       stderr: OOM,
-      succeedOn: (args) => args.some((a) => a.endsWith(small.fileName)),
+      succeedOn: (args) => Number(args[args.indexOf("-c") + 1]) <= 65536,
     });
     const r = await launcher.start(gpuProfile(large));
     expect(r.status).toBe("ready");
-
-    const st = launcher.getStatus();
-    expect(st.backendMode).toBe("vulkan");
-    expect(st.backendWarning).toContain(small.label);
-    // The winning attempt is the small model WITH speculation — the ladder does
-    // not throw away speed it does not have to.
-    const winner = attempts[attempts.length - 1]!;
-    expect(speculates(winner)).toBe(true);
-    expect(winner.some((a) => a.endsWith(small.fileName))).toBe(true);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]![attempts[1]!.indexOf("-c") + 1]).toBe("65536");
+    expect(attempts[1]![attempts[1]!.indexOf("-n") + 1]).toBe("16384");
+    expect(launcher.getStatus().backendMode).toBe("vulkan");
+    expect(launcher.getStatus().ctxSize).toBe(65536);
+    expect(launcher.getStatus().backendWarning).toMatch(/64k context/);
   });
 
-  it("lands on the CPU with the small model when nothing fits on the GPU", async () => {
+  it("lands on the CPU when nothing fits on the GPU", async () => {
     const { launcher, attempts } = harness({
       stderr: OOM,
       succeedOn: (args) => args[args.indexOf("-ngl") + 1] === "0",
@@ -321,15 +307,14 @@ describe("launcher — recovery from an allocation failure", () => {
     expect(st.backendWarning).toMatch(/on the CPU/);
     const winner = attempts[attempts.length - 1]!;
     expect(winner.some((a) => a.endsWith(small.fileName))).toBe(true);
-    // The CPU-specific draft length, not the GPU one.
-    expect(winner[winner.indexOf("--spec-draft-n-max") + 1]).toBe(String(CPU_SPEC_DRAFT_N_MAX));
+    expect(winner).not.toContain("--spec-type");
   });
 
   it("offers a download instead of a stderr tail when no CPU-capable model is present", async () => {
     const { launcher } = harness({
       stderr: OOM,
       succeedOn: () => false,
-      present: only(large),
+      present: presentNone,
     });
     const r = await launcher.start(gpuProfile(large));
     expect(r.status).toBe("error");
@@ -342,13 +327,11 @@ describe("launcher — recovery from an allocation failure", () => {
   });
 
   it("walks the GPU rungs on the REAL out-of-memory stderr", async () => {
-    // Regression guard for the tie above: with the real text, the launcher must
-    // try "4B without speculation" before it considers the CPU.
     const { launcher, attempts } = harness({
       stderr: `${REAL_OOM_STDERR}\n`,
       succeedOn: (args) => !speculates(args),
     });
-    const r = await launcher.start(gpuProfile(large));
+    const r = await launcher.start({ ...gpuProfile(large), specType: "draft-mtp", specDraftNMax: 3 });
     expect(r.status).toBe("ready");
     expect(attempts).toHaveLength(2);
     expect(launcher.getStatus().backendMode).toBe("vulkan");
@@ -389,23 +372,22 @@ describe("launcher — recovery from a backend-init failure", () => {
     expect(st.backendWarning).toMatch(/Vulkan unavailable/);
   });
 
-  it("swaps the GPU-only model for the CPU-capable one", async () => {
+  it("lands on the CPU-capable model when Vulkan is unavailable", async () => {
     const { launcher, attempts } = harness({
       stderr: NO_GPU,
       succeedOn: (args) => args[args.indexOf("-ngl") + 1] === "0",
     });
     await launcher.start(gpuProfile(large));
-    // The 4B was loaded; the CPU rung must NOT keep it (minutes per reply).
     const winner = attempts[attempts.length - 1]!;
+    expect(winner[winner.indexOf("-ngl") + 1]).toBe("0");
     expect(winner.some((a) => a.endsWith(small.fileName))).toBe(true);
-    expect(winner.some((a) => a.endsWith(large.fileName))).toBe(false);
   });
 
-  it("asks the user to install the CPU model when there is no GPU and no 2B", async () => {
+  it("asks the user to install the CPU model when there is no GPU and none is downloaded", async () => {
     const { launcher } = harness({
       stderr: NO_GPU,
       succeedOn: () => false,
-      present: only(large),
+      present: presentNone,
     });
     const r = await launcher.start(gpuProfile(large));
     expect(r.status).toBe("error");

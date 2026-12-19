@@ -38,6 +38,7 @@
   // exact formula + leaf-level source.
   const FN_ORDER = [
     "gross-taxed-annual",
+    "taxes-total",
     "federal-tax",
     "ca-tax",
     "fica",
@@ -51,6 +52,7 @@
     "monthly-remaining",
     "delta-vs-base",
     "effective-rate",
+    "cash-flow",
     "package-value",
     "compounded-30",
     "sensitivity",
@@ -86,8 +88,16 @@
     /** Annual: gross (incl. taxable stipends + bonus) + non-taxable stipends +
      *  employer match + 401k stock − health premium. Null without a take-home. */
     packageValue: number | null;
+    /** Annual: (take-home − expenses) × 12 − from-cash savings (Roth IRA,
+     *  brokerage, HYSA). Null without a take-home. */
+    cashFlow: number | null;
     error: string | null;
   }
+
+  // Federal / CA / FICA / SDI rows fold into one "Taxes" total by default,
+  // and the per-account retirement lines into one "Total" row.
+  let taxesOpen = $state(false);
+  let contribsOpen = $state(false);
 
   // Bound text of the per-workspace benefit inputs (dollar strings), kept
   // apart from perWs so a refresh never overwrites what the user is typing in
@@ -127,31 +137,36 @@
   }
 
   function toInputs(b: BenefitsSettings | null): BenefitInputs {
+    if (!b) {
+      return { health: "", taxable: "", nontax: "", bonus: "", stock: "" };
+    }
     return {
-      health: formatDollars(b?.healthPremiumMonthlyDollars ?? 0),
-      taxable: formatDollars(b?.taxableStipendsAnnualDollars ?? 0),
-      nontax: formatDollars(b?.nontaxableStipendsAnnualDollars ?? 0),
-      bonus: formatDollars(b?.annualBonusDollars ?? 0),
-      stock: formatDollars(b?.annualStock401kDollars ?? 0),
+      health: formatDollars(b.healthPremiumMonthlyDollars),
+      taxable: formatDollars(b.taxableStipendsAnnualDollars),
+      nontax: formatDollars(b.nontaxableStipendsAnnualDollars),
+      bonus: formatDollars(b.annualBonusDollars),
+      stock: formatDollars(b.annualStock401kDollars),
     };
+  }
+  function parseOptionalDollars(raw: string): number | null {
+    return raw.trim() === "" ? 0 : parseDollars(raw);
   }
   // Per-workspace slice. Mutating one key only re-renders that row in the
   // comparison table; rows for other workspaces stay mounted as-is.
   let perWs = $state<Record<number, PerWs>>({});
 
-  // Sensitivity grid state. Defaults mirror the seeded ranges used before
-  // per-workspace persistence existed; loadSensitivityForm() falls back to
-  // these whenever a workspace has no saved sensitivity_settings row yet.
-  const SENS_DEFAULTS = {
-    primaryLow: "$50,000",
-    primaryHigh: "$200,000",
-    spouseLow: "$0",
-    spouseHigh: "$100,000",
+  // Sensitivity grid inputs start empty (no pre-filled dollar assumptions).
+  // Placeholders show example formats; empty fields highlight yellow.
+  const SENS_PLACEHOLDERS = {
+    primaryLow: "e.g. $50,000",
+    primaryHigh: "e.g. $200,000",
+    spouseLow: "e.g. $0",
+    spouseHigh: "e.g. $100,000",
   } as const;
-  let sensitivityPrimaryLow = $state<string>(SENS_DEFAULTS.primaryLow);
-  let sensitivityPrimaryHigh = $state<string>(SENS_DEFAULTS.primaryHigh);
-  let sensitivitySpouseLow = $state<string>(SENS_DEFAULTS.spouseLow);
-  let sensitivitySpouseHigh = $state<string>(SENS_DEFAULTS.spouseHigh);
+  let sensitivityPrimaryLow = $state<string>("");
+  let sensitivityPrimaryHigh = $state<string>("");
+  let sensitivitySpouseLow = $state<string>("");
+  let sensitivitySpouseHigh = $state<string>("");
   let sensitivity = $state<SensitivityGrid | null>(null);
   let sensitivityError = $state<string | null>(null);
   let sensitivityBusy = $state(false);
@@ -163,15 +178,29 @@
   // freshly-loaded grid/projection can't be clobbered by A's late response.
   let wsGen = 0;
 
-  // Retirement projection state.
-  let retirementAge = $state("30");
-  let retireAtAge = $state("65");
-  let retirementInitial = $state("$0");
-  let retirementGrowth = $state("0.07");
-  let retirementRothSplit = $state("0.5");
+  // Retirement projection state — starts empty until the user saves values.
+  let retirementAge = $state("");
+  let retireAtAge = $state("");
+  let retirementInitial = $state("");
+  let retirementGrowth = $state("");
+  let retirementRothSplit = $state("");
   let retirementProjection = $state<RetirementProjection | null>(null);
   let retirementError = $state<string | null>(null);
   let retirementBusy = $state(false);
+
+  const hasRetirementGaps = $derived(
+    !retirementAge.trim() ||
+      !retireAtAge.trim() ||
+      !retirementInitial.trim() ||
+      !retirementGrowth.trim() ||
+      !retirementRothSplit.trim(),
+  );
+  const hasSensitivityGaps = $derived(
+    !sensitivityPrimaryLow.trim() ||
+      !sensitivityPrimaryHigh.trim() ||
+      !sensitivitySpouseLow.trim() ||
+      !sensitivitySpouseHigh.trim(),
+  );
 
   $effect(() => {
     if (ws.list.length > 0 && selected.size === 0) {
@@ -206,10 +235,9 @@
     const hadSensitivity = await loadSensitivityForm(id, gen);
     if (gen !== wsGen) return;
     if (hadRetirement) void runRetirement(id, gen);
-    // Always render the grid on load: with a saved row we use its ranges, and
-    // without one we fall back to SENS_DEFAULTS (set by loadSensitivityForm) so
-    // the 5x5 grid shows immediately instead of staying blank until Recalculate.
-    void runSensitivityCompute(id, gen);
+    // Only auto-compute the grid when the user has saved sensitivity ranges;
+    // otherwise leave the inputs empty and highlighted yellow.
+    if (hadSensitivity) void runSensitivityCompute(id, gen);
   }
 
   // firstLoadDone gates the initial-mount skeleton ONLY. After the very first
@@ -251,6 +279,9 @@
                   t.healthPremiumDollars,
               )
             : null,
+          cashFlow: t
+            ? round2(12 * (t.monthlyTakeHomeDollars - expMonthly) - t.fromCashContribDollars)
+            : null,
           error: null,
         },
       };
@@ -263,6 +294,7 @@
           remaining: 0,
           contribs: NO_CONTRIBS,
           packageValue: null,
+          cashFlow: null,
           error: (e as Error).message,
         },
       };
@@ -275,11 +307,11 @@
   async function saveBenefits(id: number): Promise<void> {
     const inp = benefitInputs[id];
     if (!inp) return;
-    const health = parseDollars(inp.health);
-    const taxable = parseDollars(inp.taxable);
-    const nontax = parseDollars(inp.nontax);
-    const bonus = parseDollars(inp.bonus);
-    const stock = parseDollars(inp.stock);
+    const health = parseOptionalDollars(inp.health);
+    const taxable = parseOptionalDollars(inp.taxable);
+    const nontax = parseOptionalDollars(inp.nontax);
+    const bonus = parseOptionalDollars(inp.bonus);
+    const stock = parseOptionalDollars(inp.stock);
     const amounts = [health, taxable, nontax, bonus, stock];
     if (health === null || taxable === null || nontax === null || bonus === null || stock === null || amounts.some((v) => (v ?? 0) < 0)) {
       benefitErrors = { ...benefitErrors, [id]: "Enter dollar amounts of $0 or more." };
@@ -306,7 +338,7 @@
         },
       };
       await refreshWorkspaceRow(id);
-      if (id === ws.activeId) void runSensitivityCompute(id, wsGen);
+      if (id === ws.activeId && !hasSensitivityGaps) void runSensitivityCompute(id, wsGen);
     } catch (e) {
       benefitErrors = { ...benefitErrors, [id]: (e as Error).message };
     }
@@ -351,6 +383,7 @@
     isBase: boolean;
     deltaRemaining: number;
     deltaPackage: number | null;
+    deltaCashFlow: number | null;
   }
   const compareRows = $derived<CompareRow[]>(((): CompareRow[] => {
     const ids = [...selected];
@@ -359,7 +392,7 @@
       const w = ws.list.find((x) => x.id === id);
       const p = perWs[id];
       if (!w || !p) continue;
-      rows.push({ ws: w, ...p, isBase: false, deltaRemaining: 0, deltaPackage: null });
+      rows.push({ ws: w, ...p, isBase: false, deltaRemaining: 0, deltaPackage: null, deltaCashFlow: null });
     }
     const base = rows.find((r) => r.ws.kind === "current") ?? rows[0];
     return rows.map((r) => ({
@@ -370,13 +403,26 @@
         base && r.packageValue !== null && base.packageValue !== null
           ? round2(r.packageValue - base.packageValue)
           : null,
+      deltaCashFlow:
+        base && r.cashFlow !== null && base.cashFlow !== null
+          ? round2(r.cashFlow - base.cashFlow)
+          : null,
     }));
   })());
 
   // Hide the HSA row unless some compared workspace actually contributes.
   const showHsa = $derived(compareRows.some((r) => r.contribs.hsa > 0));
+  function contribTotal(c: Contribs): number {
+    return round2(c.traditional401k + c.roth401k + c.rothIra + c.hsa + c.employerMatch + c.stock401k);
+  }
   const anyContribs = $derived(
     compareRows.some((r) => Object.values(r.contribs).some((v) => v > 0)),
+  );
+  const hasBenefitGaps = $derived(
+    compareRows.some((r) => {
+      const inp = benefitInputs[r.ws.id];
+      return inp && (!inp.bonus.trim() || !inp.stock.trim() || !inp.health.trim() || !inp.taxable.trim() || !inp.nontax.trim());
+    }),
   );
 
 
@@ -392,18 +438,18 @@
         retirementAge = String(rs.currentAge);
         retireAtAge = String(rs.retirementAge);
         retirementInitial = formatDollars(rs.initialBalanceDollars);
-        retirementGrowth = String(rs.growthRate);
-        retirementRothSplit = String(rs.rothSplitPct);
+        retirementGrowth = String(round2(rs.growthRate * 100));
+        retirementRothSplit = String(round2(rs.rothSplitPct * 100));
         return true;
       }
-      retirementAge = "30"; retireAtAge = "65"; retirementInitial = "$0";
-      retirementGrowth = "0.07"; retirementRothSplit = "0.5";
+      retirementAge = ""; retireAtAge = ""; retirementInitial = "";
+      retirementGrowth = ""; retirementRothSplit = "";
       retirementProjection = null;
       return false;
     } catch {
       if (gen !== wsGen) return false;
-      retirementAge = "30"; retireAtAge = "65"; retirementInitial = "$0";
-      retirementGrowth = "0.07"; retirementRothSplit = "0.5";
+      retirementAge = ""; retireAtAge = ""; retirementInitial = "";
+      retirementGrowth = ""; retirementRothSplit = "";
       retirementProjection = null;
       return false;
     }
@@ -428,10 +474,10 @@
       sensitivitySpouseHigh = formatDollars(ss.spouseHighDollars);
       return true;
     }
-    sensitivityPrimaryLow = SENS_DEFAULTS.primaryLow;
-    sensitivityPrimaryHigh = SENS_DEFAULTS.primaryHigh;
-    sensitivitySpouseLow = SENS_DEFAULTS.spouseLow;
-    sensitivitySpouseHigh = SENS_DEFAULTS.spouseHigh;
+    sensitivityPrimaryLow = "";
+    sensitivityPrimaryHigh = "";
+    sensitivitySpouseLow = "";
+    sensitivitySpouseHigh = "";
     sensitivity = null;
     return false;
   }
@@ -524,13 +570,22 @@
     const cur = Number.parseInt(retirementAge, 10);
     const ret = Number.parseInt(retireAtAge, 10);
     const initDollars = parseDollars(retirementInitial);
-    const growth = Number.parseFloat(retirementGrowth);
-    const rothSplit = Number.parseFloat(retirementRothSplit);
-    if (!Number.isFinite(cur) || !Number.isFinite(ret) || initDollars === null) {
-      retirementError = "Enter valid numbers."; return;
+    const growthPct = Number.parseFloat(retirementGrowth.replace(/%/g, "").trim());
+    const rothPct = Number.parseFloat(retirementRothSplit.replace(/%/g, "").trim());
+    if (
+      !Number.isFinite(cur) ||
+      !Number.isFinite(ret) ||
+      initDollars === null ||
+      !Number.isFinite(growthPct) ||
+      !Number.isFinite(rothPct)
+    ) {
+      retirementError = "Fill in all five required fields with valid numbers."; return;
     }
+    if (growthPct < 0 || growthPct > 50) { retirementError = "Annual growth (%) must be between 0 and 50."; return; }
     if (ret <= cur) { retirementError = "Retirement age must be > current age."; return; }
-    if (rothSplit < 0 || rothSplit > 1) { retirementError = "Roth split must be between 0 and 1."; return; }
+    if (rothPct < 0 || rothPct > 100) { retirementError = "Roth share (%) must be between 0 and 100."; return; }
+    const growth = growthPct / 100;
+    const rothSplit = rothPct / 100;
     const gen = wsGen;
     retirementError = null;
     retirementBusy = true;
@@ -618,7 +673,16 @@
     <em>Scenarios are sandboxes</em> — clones of <strong>Current</strong> where you can model a move, a raise, or a new fixed cost without disturbing the original ledger. Toggle any to include or exclude it from the comparison below.
   </p>
 
+  {#if hasRetirementGaps || hasSensitivityGaps || hasBenefitGaps}
+    <div class="bk-field-legend" data-testid="planning-field-legend" role="note">
+      <span class="bk-legend-item"><span class="bk-legend-swatch needed"></span><strong>Red</strong> = required to calculate</span>
+      <span class="bk-legend-item"><span class="bk-legend-swatch recommended"></span><strong>Yellow</strong> = recommended / optional</span>
+      <span class="bk-text-3" style="margin-left: auto">Click any <code class="bk-mono">req</code> / <code class="bk-mono">rec</code> tag or empty box for help.</span>
+    </div>
+  {/if}
+
   <EdSection
+    id="pay-package"
     num={1}
     title="Scenarios, side-by-side"
     deck="Compare job offers: each scenario column takes its own bonus, 401k stock, health premium and stipends, pulls 401k / Roth / IRA contributions and employer match from that workspace's savings accounts, and runs the full tax math. Δ rows compare against the base workspace (Current)."
@@ -660,7 +724,14 @@
           </tr>
         </thead>
         <tbody>
-          <tr class="pl-group"><td colspan={compareRows.length + 1}>Pay package — edit per scenario</td></tr>
+          <tr class="pl-group">
+            <td colspan={compareRows.length + 1}>
+              Pay package — edit per scenario
+              {#if hasBenefitGaps}
+                <button type="button" class="bk-tag-recommended bk-tag-btn" onclick={() => setModal("guide-benefits")}>rec · help</button>
+              {/if}
+            </td>
+          </tr>
           <tr>
             <td style="color: var(--text-2)">
               Annual bonus <span class="bk-text-3">/yr</span><FootnoteRef topic="annual-bonus" n={FN["annual-bonus"]} onopen={openFootnote} />
@@ -670,6 +741,8 @@
                 {#if benefitInputs[r.ws.id]}
                   <input
                     class="bk-input pl-money-input"
+                    class:bk-recommended={!benefitInputs[r.ws.id].bonus.trim()}
+                    placeholder="0"
                     aria-label={`Annual bonus, ${r.ws.name}`}
                     data-testid={`benefit-bonus-${r.ws.id}`}
                     bind:value={benefitInputs[r.ws.id].bonus}
@@ -688,6 +761,8 @@
                 {#if benefitInputs[r.ws.id]}
                   <input
                     class="bk-input pl-money-input"
+                    class:bk-recommended={!benefitInputs[r.ws.id].stock.trim()}
+                    placeholder="0"
                     aria-label={`Annual employer stock into 401k, ${r.ws.name}`}
                     data-testid={`benefit-stock-${r.ws.id}`}
                     bind:value={benefitInputs[r.ws.id].stock}
@@ -706,6 +781,8 @@
                 {#if benefitInputs[r.ws.id]}
                   <input
                     class="bk-input pl-money-input"
+                    class:bk-recommended={!benefitInputs[r.ws.id].health.trim()}
+                    placeholder="0"
                     aria-label={`Health premium per month, ${r.ws.name}`}
                     data-testid={`benefit-health-${r.ws.id}`}
                     bind:value={benefitInputs[r.ws.id].health}
@@ -724,6 +801,8 @@
                 {#if benefitInputs[r.ws.id]}
                   <input
                     class="bk-input pl-money-input"
+                    class:bk-recommended={!benefitInputs[r.ws.id].taxable.trim()}
+                    placeholder="0"
                     aria-label={`Taxable stipends per year, ${r.ws.name}`}
                     data-testid={`benefit-taxable-${r.ws.id}`}
                     bind:value={benefitInputs[r.ws.id].taxable}
@@ -742,6 +821,8 @@
                 {#if benefitInputs[r.ws.id]}
                   <input
                     class="bk-input pl-money-input"
+                    class:bk-recommended={!benefitInputs[r.ws.id].nontax.trim()}
+                    placeholder="0"
                     aria-label={`Non-taxable stipends per year, ${r.ws.name}`}
                     data-testid={`benefit-nontax-${r.ws.id}`}
                     bind:value={benefitInputs[r.ws.id].nontax}
@@ -749,7 +830,7 @@
                   />
                 {/if}
                 {#if benefitErrors[r.ws.id]}
-                  <div style="color: var(--negative); font-size: 12px" data-testid={`benefit-error-${r.ws.id}`}>{benefitErrors[r.ws.id]}</div>
+                  <div style="color: var(--negative); font-size: calc(12px * var(--font-scale, 1))" data-testid={`benefit-error-${r.ws.id}`}>{benefitErrors[r.ws.id]}</div>
                 {/if}
               </td>
             {/each}
@@ -761,12 +842,36 @@
             </td>
           </tr>
           {#if !anyContribs}
-            <tr>
-              <td colspan={compareRows.length + 1} class="bk-text-3" style="font-style: italic">
+            <tr
+              class="bk-guide-row recommended"
+              role="button"
+              tabindex="0"
+              onclick={() => setModal("guide-savings")}
+              onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setModal("guide-savings"); } }}
+            >
+              <td colspan={compareRows.length + 1} style="color: var(--warning); font-style: italic">
                 No 401k / Roth / IRA accounts with contributions in these workspaces — add them on the Budget page (savings), per scenario.
+                <span class="bk-guide-hint recommended" style="margin-left: 8px; font-style: normal">How to fill →</span>
               </td>
             </tr>
           {:else}
+            <tr>
+              <td style="color: var(--text-2)">
+                <button
+                  type="button"
+                  class="pl-disclosure"
+                  aria-expanded={contribsOpen}
+                  data-testid="contribs-toggle"
+                  onclick={() => (contribsOpen = !contribsOpen)}
+                ><span class="pl-caret" class:pl-caret-open={contribsOpen}>▸</span> Total, incl. employer</button>
+              </td>
+              {#each compareRows as r (r.ws.id)}
+                <td class="bk-cell-num" data-testid={`row-contrib-total-${r.ws.id}`}>
+                  <span class="bk-num">{formatDollars(contribTotal(r.contribs))}</span>
+                </td>
+              {/each}
+            </tr>
+            {#if contribsOpen}
             {#each [
               { key: "traditional401k", label: "Traditional 401k" },
               { key: "roth401k", label: "Roth 401k" },
@@ -775,7 +880,7 @@
               { key: "employerMatch", label: "Employer match" },
               { key: "stock401k", label: "Employer stock (401k)" },
             ] as line (line.key)}
-              <tr>
+              <tr class="pl-detail">
                 <td style="color: var(--text-2)">{line.label}</td>
                 {#each compareRows as r (r.ws.id)}
                   <td class="bk-cell-num" data-testid={`row-contrib-${line.key}-${r.ws.id}`}>
@@ -784,6 +889,7 @@
                 {/each}
               </tr>
             {/each}
+            {/if}
           {/if}
 
           <tr class="pl-group"><td colspan={compareRows.length + 1}>Taxes &amp; cash flow</td></tr>
@@ -799,6 +905,25 @@
           </tr>
           <tr>
             <td style="color: var(--text-2)">
+              <button
+                type="button"
+                class="pl-disclosure"
+                aria-expanded={taxesOpen}
+                data-testid="taxes-toggle"
+                onclick={() => (taxesOpen = !taxesOpen)}
+              ><span class="pl-caret" class:pl-caret-open={taxesOpen}>▸</span> Taxes &amp; FICA</button><FootnoteRef topic="taxes-total" n={FN["taxes-total"]} onopen={openFootnote} />
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num" data-testid={`row-taxes-${r.ws.id}`}>
+                <span class="bk-num">{r.takeHome
+                  ? formatDollars(-round2(r.takeHome.federalTaxDollars + r.takeHome.caTaxDollars + r.takeHome.ficaDollars + r.takeHome.caSdiDollars))
+                  : "—"}</span>
+              </td>
+            {/each}
+          </tr>
+          {#if taxesOpen}
+          <tr class="pl-detail">
+            <td style="color: var(--text-2)">
               Federal tax<FootnoteRef topic="federal-tax" n={FN["federal-tax"]} onopen={openFootnote} />
             </td>
             {#each compareRows as r (r.ws.id)}
@@ -807,9 +932,9 @@
               </td>
             {/each}
           </tr>
-          <tr>
+          <tr class="pl-detail">
             <td style="color: var(--text-2)">
-              State (CA) tax<FootnoteRef topic="ca-tax" n={FN["ca-tax"]} onopen={openFootnote} />
+              State tax<FootnoteRef topic="ca-tax" n={FN["ca-tax"]} onopen={openFootnote} />
             </td>
             {#each compareRows as r (r.ws.id)}
               <td class="bk-cell-num" data-testid={`row-ca-${r.ws.id}`}>
@@ -817,7 +942,7 @@
               </td>
             {/each}
           </tr>
-          <tr>
+          <tr class="pl-detail">
             <td style="color: var(--text-2)">
               FICA<FootnoteRef topic="fica" n={FN["fica"]} onopen={openFootnote} />
             </td>
@@ -825,6 +950,13 @@
               <td class="bk-cell-num"><span class="bk-num">{r.takeHome ? formatDollars(-r.takeHome.ficaDollars) : "—"}</span></td>
             {/each}
           </tr>
+          <tr class="pl-detail">
+            <td style="color: var(--text-2)">CA SDI</td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num"><span class="bk-num">{r.takeHome ? formatDollars(-r.takeHome.caSdiDollars) : "—"}</span></td>
+            {/each}
+          </tr>
+          {/if}
           <tr>
             <td style="color: var(--text-2)">Health premium <span class="bk-text-3">/yr</span></td>
             {#each compareRows as r (r.ws.id)}
@@ -859,7 +991,7 @@
               <td class="bk-cell-num" data-testid={`row-monthly-${r.ws.id}`}>
                 <span
                   class="bk-num"
-                  style="font-weight: 600; font-size: 15px"
+                  style="font-weight: 600; font-size: calc(15px * var(--font-scale, 1))"
                   style:color={r.remaining < 0 ? "var(--negative)" : "var(--positive)"}
                 >{r.takeHome ? formatDollars(r.remaining) : "—"}</span>
               </td>
@@ -867,7 +999,7 @@
           </tr>
           <tr>
             <td style="font-style: italic; color: var(--text-3)">
-              Δ vs base<FootnoteRef topic="delta-vs-base" n={FN["delta-vs-base"]} onopen={openFootnote} />
+              Difference vs Current<FootnoteRef topic="delta-vs-base" n={FN["delta-vs-base"]} onopen={openFootnote} />
             </td>
             {#each compareRows as r (r.ws.id)}
               <td class="bk-cell-num">
@@ -892,11 +1024,40 @@
           </tr>
           <tr style="background: var(--surface-2)">
             <td style="font-family: var(--font-display); font-weight: 600">
+              Cash flow <span class="bk-text-3" style="font-weight: 400">/yr</span><FootnoteRef topic="cash-flow" n={FN["cash-flow"]} onopen={openFootnote} />
+            </td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num" data-testid={`row-cashflow-${r.ws.id}`}>
+                <span
+                  class="bk-num"
+                  style="font-weight: 600; font-size: calc(15px * var(--font-scale, 1))"
+                  style:color={r.cashFlow !== null && r.cashFlow < 0 ? "var(--negative)" : "var(--positive)"}
+                >{r.cashFlow !== null ? formatDollars(r.cashFlow) : "—"}</span>
+              </td>
+            {/each}
+          </tr>
+          <tr>
+            <td style="font-style: italic; color: var(--text-3)">Cash flow Δ vs base</td>
+            {#each compareRows as r (r.ws.id)}
+              <td class="bk-cell-num">
+                {#if r.isBase || r.deltaCashFlow === null}
+                  <span class="bk-text-3">—</span>
+                {:else}
+                  <span
+                    class="bk-num"
+                    style:color={r.deltaCashFlow >= 0 ? "var(--positive)" : "var(--negative)"}
+                  >{formatDollars(r.deltaCashFlow, { withSign: true })}</span>
+                {/if}
+              </td>
+            {/each}
+          </tr>
+          <tr style="background: var(--surface-2)">
+            <td style="font-family: var(--font-display); font-weight: 600">
               Package value <span class="bk-text-3" style="font-weight: 400">/yr</span><FootnoteRef topic="package-value" n={FN["package-value"]} onopen={openFootnote} />
             </td>
             {#each compareRows as r (r.ws.id)}
               <td class="bk-cell-num" data-testid={`row-package-${r.ws.id}`}>
-                <span class="bk-num" style="font-weight: 600; font-size: 15px">{r.packageValue !== null ? formatDollars(r.packageValue) : "—"}</span>
+                <span class="bk-num" style="font-weight: 600; font-size: calc(15px * var(--font-scale, 1))">{r.packageValue !== null ? formatDollars(r.packageValue) : "—"}</span>
               </td>
             {/each}
           </tr>
@@ -931,26 +1092,27 @@
   {/if}
 
   <EdSection
+    id="sensitivity"
     num={2}
     title="Sensitivity grid"
     deck="A 5×5 sweep of monthly remaining across primary × spouse annual gross. Red cells = expenses outpace take-home; green = surplus. Every cell uses the same formula — click for the breakdown."
   >
     <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: end; margin-bottom: 12px">
       <label class="bk-field" style="min-width: 110px">
-        <span class="bk-field-label">Primary low</span>
-        <input class="bk-input" data-testid="sens-primary-low" bind:value={sensitivityPrimaryLow} />
+        <span class="bk-field-label">Primary low {#if !sensitivityPrimaryLow.trim()}<button type="button" class="bk-tag-recommended bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-sensitivity"); }}>rec</button>{/if}</span>
+        <input class="bk-input" class:bk-recommended={!sensitivityPrimaryLow.trim()} placeholder={SENS_PLACEHOLDERS.primaryLow} data-testid="sens-primary-low" bind:value={sensitivityPrimaryLow} />
       </label>
       <label class="bk-field" style="min-width: 110px">
-        <span class="bk-field-label">Primary high</span>
-        <input class="bk-input" data-testid="sens-primary-high" bind:value={sensitivityPrimaryHigh} />
+        <span class="bk-field-label">Primary high {#if !sensitivityPrimaryHigh.trim()}<button type="button" class="bk-tag-recommended bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-sensitivity"); }}>rec</button>{/if}</span>
+        <input class="bk-input" class:bk-recommended={!sensitivityPrimaryHigh.trim()} placeholder={SENS_PLACEHOLDERS.primaryHigh} data-testid="sens-primary-high" bind:value={sensitivityPrimaryHigh} />
       </label>
       <label class="bk-field" style="min-width: 110px">
-        <span class="bk-field-label">Spouse low</span>
-        <input class="bk-input" data-testid="sens-spouse-low" bind:value={sensitivitySpouseLow} />
+        <span class="bk-field-label">Spouse low {#if !sensitivitySpouseLow.trim()}<button type="button" class="bk-tag-recommended bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-sensitivity"); }}>rec</button>{/if}</span>
+        <input class="bk-input" class:bk-recommended={!sensitivitySpouseLow.trim()} placeholder={SENS_PLACEHOLDERS.spouseLow} data-testid="sens-spouse-low" bind:value={sensitivitySpouseLow} />
       </label>
       <label class="bk-field" style="min-width: 110px">
-        <span class="bk-field-label">Spouse high</span>
-        <input class="bk-input" data-testid="sens-spouse-high" bind:value={sensitivitySpouseHigh} />
+        <span class="bk-field-label">Spouse high {#if !sensitivitySpouseHigh.trim()}<button type="button" class="bk-tag-recommended bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-sensitivity"); }}>rec</button>{/if}</span>
+        <input class="bk-input" class:bk-recommended={!sensitivitySpouseHigh.trim()} placeholder={SENS_PLACEHOLDERS.spouseHigh} data-testid="sens-spouse-high" bind:value={sensitivitySpouseHigh} />
       </label>
       <button
         type="button"
@@ -968,7 +1130,7 @@
     {#if sensitivity}
       {@const maxAbs = Math.max(...sensitivity.grid.flat().map((v) => Math.abs(v)), 1)}
       <div style="display: flex; justify-content: flex-end; margin-bottom: 6px">
-        <span class="bk-text-3" style="font-size: 12px; font-style: italic">
+        <span class="bk-text-3" style="font-size: calc(12px * var(--font-scale, 1)); font-style: italic">
           Each cell<FootnoteRef topic="sensitivity" n={FN["sensitivity"]} onopen={openFootnote} /> = takeHome(primary, spouse) − monthly expenses
         </span>
       </div>
@@ -1005,37 +1167,48 @@
           </tbody>
         </table>
       </div>
-      <div class="bk-text-3" style="margin-top: 10px; font-size: 12px; font-style: italic">
+      <div class="bk-text-3" style="margin-top: 10px; font-size: calc(12px * var(--font-scale, 1)); font-style: italic">
         Uses this workspace's expenses, tax settings, and pretax buckets.
       </div>
     {:else if !sensitivityBusy}
-      <p class="bk-text" data-testid="sens-empty">Pick an active workspace (top right) and press Recalculate.</p>
+      <button
+        type="button"
+        class="bk-text bk-guide-row recommended"
+        data-testid="sens-empty"
+        onclick={() => setModal("guide-sensitivity")}
+        style="width: 100%; text-align: left; padding: 12px 14px; border: 1px dashed color-mix(in oklab, var(--warning) 60%, var(--border)); border-radius: var(--radius-sm); background: color-mix(in oklab, var(--warning) 6%, transparent); color: var(--warning)"
+      >
+        Fill in the yellow salary ranges above and press Recalculate.
+        <span class="bk-guide-hint recommended" style="margin-left: 8px">How to fill →</span>
+      </button>
     {/if}
   </EdSection>
 
   <EdSection
+    id="retirement"
     num={3}
     title="Retirement projection"
     deck="Year-by-year balance growth from current age to retirement age. Contributions sum from this workspace's 401k / Roth‑IRA / Roth‑401k buckets."
   >
     <div style="display: grid; grid-template-columns: repeat(5, 1fr) auto; gap: 10px; margin-bottom: 22px; align-items: end">
-      <label class="bk-field"><span class="bk-field-label">Current age</span>
-        <input class="bk-input" data-testid="ret-current-age" bind:value={retirementAge} />
+      <label class="bk-field"><span class="bk-field-label">Current age {#if !retirementAge.trim()}<button type="button" class="bk-tag-needed bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-retirement"); }}>req</button>{/if}</span>
+        <input class="bk-input" class:bk-needed={!retirementAge.trim()} placeholder="e.g. 30" data-testid="ret-current-age" bind:value={retirementAge} />
       </label>
-      <label class="bk-field"><span class="bk-field-label">Retire at</span>
-        <input class="bk-input" data-testid="ret-retire-age" bind:value={retireAtAge} />
+      <label class="bk-field"><span class="bk-field-label">Retire at {#if !retireAtAge.trim()}<button type="button" class="bk-tag-needed bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-retirement"); }}>req</button>{/if}</span>
+        <input class="bk-input" class:bk-needed={!retireAtAge.trim()} placeholder="e.g. 65" data-testid="ret-retire-age" bind:value={retireAtAge} />
       </label>
-      <label class="bk-field"><span class="bk-field-label">Initial balance</span>
-        <input class="bk-input" data-testid="ret-initial" bind:value={retirementInitial} />
+      <label class="bk-field"><span class="bk-field-label">Initial balance {#if !retirementInitial.trim()}<button type="button" class="bk-tag-needed bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-retirement"); }}>req</button>{/if}</span>
+        <input class="bk-input" class:bk-needed={!retirementInitial.trim()} placeholder="e.g. $0" data-testid="ret-initial" bind:value={retirementInitial} />
       </label>
-      <label class="bk-field"><span class="bk-field-label">Growth rate</span>
-        <input class="bk-input" data-testid="ret-growth" bind:value={retirementGrowth} />
+      <label class="bk-field"><span class="bk-field-label">Annual growth (%) {#if !retirementGrowth.trim()}<button type="button" class="bk-tag-needed bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-retirement"); }}>req</button>{/if}</span>
+        <input class="bk-input" class:bk-needed={!retirementGrowth.trim()} placeholder="e.g. 7" data-testid="ret-growth" bind:value={retirementGrowth} />
       </label>
       <label class="bk-field">
         <span class="bk-field-label">
-          Roth split<FootnoteRef topic="roth-split" n={FN["roth-split"]} onopen={openFootnote} />
+          Roth share (%)<FootnoteRef topic="roth-split" n={FN["roth-split"]} onopen={openFootnote} />
+          {#if !retirementRothSplit.trim()}<button type="button" class="bk-tag-needed bk-tag-btn" onclick={(e) => { e.preventDefault(); e.stopPropagation(); setModal("guide-retirement"); }}>req</button>{/if}
         </span>
-        <input class="bk-input" data-testid="ret-roth-split" bind:value={retirementRothSplit} />
+        <input class="bk-input" class:bk-needed={!retirementRothSplit.trim()} placeholder="e.g. 50" data-testid="ret-roth-split" bind:value={retirementRothSplit} />
       </label>
       <button
         type="button"
@@ -1058,19 +1231,19 @@
           <div class="ed-money-label">
             Annual contribution<FootnoteRef topic="retirement-annual" n={FN["retirement-annual"]} onopen={openFootnote} />
           </div>
-          <div class="ed-money-val" style="font-size: 32px">{formatDollars(retirementProjection.annualContributionDollars)}</div>
+          <div class="ed-money-val" style="font-size: calc(32px * var(--font-scale, 1))">{formatDollars(retirementProjection.annualContributionDollars)}</div>
         </div>
         <div style="padding: 18px 20px; border-right: 1px solid var(--border)" data-testid="ret-pretax">
           <div class="ed-money-label">
             Pre-tax @ retirement<FootnoteRef topic="retirement-pretax" n={FN["retirement-pretax"]} onopen={openFootnote} />
           </div>
-          <div class="ed-money-val" style="font-size: 32px">{formatDollarsWhole(retirementProjection.preTaxAtRetirementDollars)}</div>
+          <div class="ed-money-val" style="font-size: calc(32px * var(--font-scale, 1))">{formatDollarsWhole(retirementProjection.preTaxAtRetirementDollars)}</div>
         </div>
         <div style="padding: 18px 20px" data-testid="ret-aftertax">
           <div class="ed-money-label">
             After-tax @ retirement<FootnoteRef topic="retirement-aftertax" n={FN["retirement-aftertax"]} onopen={openFootnote} />
           </div>
-          <div class="ed-money-val" style="font-size: 32px; color: var(--positive)">{formatDollarsWhole(retirementProjection.afterTaxAtRetirementDollars)}</div>
+          <div class="ed-money-val" style="font-size: calc(32px * var(--font-scale, 1)); color: var(--positive)">{formatDollarsWhole(retirementProjection.afterTaxAtRetirementDollars)}</div>
         </div>
       </div>
 
@@ -1120,18 +1293,28 @@
         </svg>
       </div>
 
-      <div style="display: flex; gap: 18px; margin-top: 12px; font-size: 12px; color: var(--text-2)">
+      <div style="display: flex; gap: 18px; margin-top: 12px; font-size: calc(12px * var(--font-scale, 1)); color: var(--text-2)">
         <span style="display: flex; align-items: center; gap: 6px"><i style="width: 14px; height: 2px; background: var(--positive); display: inline-block"></i>Total balance</span>
         <span style="display: flex; align-items: center; gap: 6px"><i style="width: 14px; height: 2px; background: var(--warning); display: inline-block"></i>Traditional (pre-tax)</span>
         <span style="display: flex; align-items: center; gap: 6px"><i style="width: 14px; height: 2px; background: var(--info); display: inline-block"></i>Roth (post-tax)</span>
       </div>
     {:else if !retirementBusy}
-      <p class="bk-text" data-testid="ret-empty">No projection yet — set values above and press Save &amp; project.</p>
+      <button
+        type="button"
+        class="bk-text bk-guide-row needed"
+        data-testid="ret-empty"
+        onclick={() => setModal("guide-retirement")}
+        style="width: 100%; text-align: left; padding: 12px 14px; border: 1px dashed color-mix(in oklab, var(--negative) 60%, var(--border)); border-radius: var(--radius-sm); background: color-mix(in oklab, var(--negative) 6%, transparent); color: var(--negative)"
+      >
+        No projection yet — fill in the 5 red boxes above and press Save &amp; project.
+        <span class="bk-guide-hint needed" style="margin-left: 8px">How to fill →</span>
+      </button>
     {/if}
   </EdSection>
 
   <div class="ed-footnotes" data-testid="footnotes">
     <div><b>[{FN["gross-taxed-annual"]}] Annual gross (taxed).</b> Σ income.grossAnnualDollars where taxStatus='taxed', per workspace.</div>
+    <div><b>[{FN["taxes-total"]}] Taxes &amp; FICA.</b> federal + CA + FICA + CA SDI, per year. Click the row to expand the breakdown.</div>
     <div><b>[{FN["federal-tax"]}] Federal tax.</b> Progressive bracket math on (taxedGross − pretax) using 2025 federal brackets at this workspace's filing status.</div>
     <div><b>[{FN["ca-tax"]}] CA state tax.</b> CA progressive brackets + CA-SDI surcharge on the same base.</div>
     <div><b>[{FN["fica"]}] FICA.</b> grossTaxed × 7.65% (6.2% SS + 1.45% Medicare).</div>
@@ -1139,12 +1322,13 @@
     <div><b>[{FN["stock-401k"]}] Annual stock → 401k.</b> Employer stock contributed into the 401k: not taxed now, not in take-home; added to the retirement projection's annual contribution and to package value.</div>
     <div><b>[{FN["health-premium"]}] Health premium.</b> Employee share, withheld pre-tax: reduces federal + CA taxable income and FICA/SDI wages, and comes out of take-home. Annual = monthly × 12.</div>
     <div><b>[{FN["stipends"]}] Stipends.</b> Taxable stipends are added to the primary filer's taxed wages (not to the salary a %-of-salary 401k uses); non-taxable stipends are added to take-home cash.</div>
-    <div><b>[{FN["retirement-contribs"]}] Retirement contributions.</b> Σ employee contribution × 12 per account type, and Σ employer match × 12, from the workspace's savings rows; %-of-salary resolves against the owner's taxed salary.</div>
+    <div><b>[{FN["retirement-contribs"]}] Retirement contributions.</b> Σ employee contribution × 12 per account type, and Σ employer match × 12, from the workspace's savings rows, plus employer 401k stock; %-of-salary resolves against the owner's taxed salary. The total row sums them; click it for the per-account lines.</div>
     <div><b>[{FN["monthly-take-home"]}] Monthly take-home.</b> (gross − taxes − pre-tax payroll − health premium − post-tax payroll + non-taxable stipends) ÷ 12.</div>
     <div><b>[{FN["monthly-expenses"]}] Monthly expenses.</b> Σ freqToMonthly(expense) per workspace.</div>
     <div><b>[{FN["monthly-remaining"]}] Monthly remaining.</b> monthlyTakeHome − monthlyExpenses per workspace.</div>
     <div><b>[{FN["delta-vs-base"]}] Δ vs base.</b> thisWorkspace.monthlyRemaining − baseWorkspace.monthlyRemaining (base = Current).</div>
     <div><b>[{FN["effective-rate"]}] Effective rate.</b> (fed + ca + fica + caSdi) ÷ grossTaxed annual.</div>
+    <div><b>[{FN["cash-flow"]}] Cash flow.</b> (monthly take-home − monthly expenses) × 12 − from-cash savings (Roth IRA, brokerage, HYSA): the cash left each year after bills and the saving that comes out of your bank account. Payroll 401k/HSA/Roth 401k is already out of take-home.</div>
     <div><b>[{FN["package-value"]}] Package value.</b> gross (incl. taxable stipends + bonus) + non-taxable stipends + employer match + 401k stock − health premium, per year. Excludes employer-paid premiums and equity.</div>
     <div><b>[{FN["compounded-30"]}] 30-year compounded delta.</b> Δ_monthly × 12 × 30 × 1.07 — rough projection at 7%.</div>
     <div><b>[{FN["sensitivity"]}] Sensitivity cells.</b> For each (primary, spouse) pair: computeTakeHome(...) − monthlyExpenses.</div>
@@ -1159,11 +1343,32 @@
 <style>
   .pl-group td {
     padding-top: 14px;
-    font-size: 11px;
+    font-size: calc(11px * var(--font-scale, 1));
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--text-3);
     border-bottom: 1px solid var(--border);
+  }
+  .pl-disclosure {
+    all: unset;
+    cursor: pointer;
+    color: inherit;
+  }
+  .pl-disclosure:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .pl-caret {
+    display: inline-block;
+    width: 1em;
+    transition: transform 120ms ease;
+  }
+  .pl-caret-open {
+    transform: rotate(90deg);
+  }
+  .pl-detail td:first-child {
+    padding-left: 28px;
+    font-size: calc(13px * var(--font-scale, 1));
   }
   .pl-money-input {
     width: 100%;

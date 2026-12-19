@@ -30,6 +30,7 @@ export interface ChatRequest {
   }>;
   tool_choice?: "auto" | "none" | "required";
   temperature?: number;
+  top_p?: number;
   max_tokens?: number;
   stop?: string[];
   /**
@@ -43,15 +44,19 @@ export interface ChatRequest {
    */
   grammar?: string;
   /**
-   * llama-server / Qwen-style chat-template controls. The Qwen3 Jinja template
-   * supports `enable_thinking`. The chat bridge runs the user-facing turn with
-   * `enable_thinking: true` for better reasoning, then HIDES the chain-of-thought
-   * from the user: reasoning arrives either in a separate `reasoning_content`
-   * field (never forwarded) or inline as <think>…</think> in `content` (stripped
-   * by think_filter). Internal meta-calls (summarization/recompression) pass
-   * `enable_thinking: false` since they only compress, not reason. Other callers
-   * may pass their own kwargs without us hardcoding the policy here.
+   * llama-server chat-template controls. K2 Horizon uses `reasoning_effort`
+   * ("high" | "medium" | "low"); user-facing turns pass "high" for best
+   * reasoning and tool calling (while hiding the chain-of-thought from the
+   * user via separated `reasoning_content` or think_filter), and lightweight
+   * internal meta-calls pass "low". Other servers/models may accept their own
+   * kwargs (e.g. Qwen's `enable_thinking`).
    */
+  /**
+   * llama-server per-request thinking token budget (`-1` unrestricted, `0` to
+   * end thinking immediately). Used by lightweight meta-calls (summarization
+   * and `/classify`) on models whose chat template always opens a think block.
+   */
+  reasoning_budget?: number;
   chat_template_kwargs?: Record<string, unknown>;
 }
 
@@ -84,7 +89,7 @@ export interface ChatStreamChunkChoice {
   delta: {
     role?: string;
     content?: string | null;
-    /** Qwen "thinking" chain-of-thought, streamed separately from `content`
+    /** Model "thinking" chain-of-thought, streamed separately from `content`
      *  when the server runs in separated-reasoning mode (the default). The
      *  chat bridge never forwards this text to the user — it only uses its
      *  presence to signal that the model is mid-reasoning ("Thinking…"). */
@@ -205,14 +210,18 @@ export function createLlamaClient(
     },
     async health(signal) {
       try {
-        // llama-server exposes /health; kobold.cpp exposes /api/v1/info — we
-        // probe /health first and fall back to a HEAD on the root.
-        const tries = [`${baseUrl.replace(/\/+$/, "")}/health`, baseUrl];
-        for (const u of tries) {
-          const res = await fetcher(u, { signal, method: "GET" });
-          if (res.ok) return { ok: true, status: res.status };
-        }
-        return { ok: false, status: 0 };
+        // llama-server exposes /health (returning 503 while loading the model,
+        // even though "/" already serves the web UI with 200). Treat 503 as
+        // definitively NOT ready; only fall back to "/" when /health is absent.
+        const healthRes = await fetcher(`${baseUrl.replace(/\/+$/, "")}/health`, {
+          signal,
+          method: "GET",
+        });
+        if (healthRes.ok) return { ok: true, status: healthRes.status };
+        if (healthRes.status === 503) return { ok: false, status: 503 };
+        const rootRes = await fetcher(baseUrl, { signal, method: "GET" });
+        if (rootRes.ok) return { ok: true, status: rootRes.status };
+        return { ok: false, status: rootRes.status };
       } catch {
         return { ok: false, status: 0 };
       }

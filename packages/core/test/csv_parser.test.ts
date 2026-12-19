@@ -90,3 +90,72 @@ describe("parseStatementCsv — rejection paths", () => {
     expect(r.warnings[0]).toMatch(/No data rows/);
   });
 });
+
+describe("parseStatementCsv — robustness (BOM, preamble, Debit/Credit, Amex, accounting)", () => {
+  it("strips UTF-8 BOM, skips bank preamble rows, and parses separate Debit/Credit columns", () => {
+    const p = fixture(
+      "bofa_checking.csv",
+      "\uFEFFSummary,,\nBeginning balance,,1000.00\n\nDate,Description,Debit,Credit\n01/15/2026,RENT PAYMENT,\"$1,850.00\",\n01/20/2026,DIRECT DEPOSIT,,\"$3,200.00\"\n",
+    );
+    const r = parseStatementCsv(p);
+    expect(r.warnings).toEqual([]);
+    expect(r.txns).toHaveLength(2);
+    expect(r.txns[0]!.postedDate).toBe("2026-01-15");
+    expect(r.txns[0]!.amountDollars).toBe(-1850);
+    expect(r.txns[1]!.amountDollars).toBe(3200);
+  });
+
+  it("inverts positive charges on Amex CSV exports and handles accounting negatives & short years", () => {
+    const p = fixture(
+      "amex_gold_2026.csv",
+      "Date,Description,Card Member,Amount,Category\n02/03/26,WHOLE FOODS MARKET,ALICE,84.25,Groceries\n02/04/26,PAYMENT THANK YOU,ALICE,($200.00),\n",
+    );
+    const r = parseStatementCsv(p);
+    expect(r.warnings).toEqual([]);
+    expect(r.txns).toHaveLength(2);
+    expect(r.txns[0]!.postedDate).toBe("2026-02-03");
+    expect(r.txns[0]!.amountDollars).toBe(-84.25);
+    expect(r.txns[0]!.accountType).toBe("amex_gold");
+    expect(r.txns[1]!.amountDollars).toBe(200);
+  });
+
+  it("parses semicolon-delimited CSVs and written month dates", () => {
+    const p = fixture(
+      "semi.csv",
+      "Date;Merchant;Amount\nJan 15, 2026;Coffee Shop;-4.75\n16 Jan 2026;Refund;4.75\n",
+    );
+    const r = parseStatementCsv(p);
+    expect(r.warnings).toEqual([]);
+    expect(r.txns).toHaveLength(2);
+    expect(r.txns[0]!.postedDate).toBe("2026-01-15");
+    expect(r.txns[0]!.amountDollars).toBe(-4.75);
+    expect(r.txns[1]!.postedDate).toBe("2026-01-16");
+    expect(r.txns[1]!.amountDollars).toBe(4.75);
+  });
+
+  it("falls back to best-effort column inference on unsupported CSV templates and flags bestEffort", () => {
+    const p = fixture(
+      "custom_credit_union.csv",
+      "When,Narrative,Value\n2026-01-05,LOCAL BAKERY,-12.40\n2026-01-09,UTILITY CO,-84.10\n",
+    );
+    const r = parseStatementCsv(p);
+    expect(r.bestEffort).toBe(true);
+    expect(r.txns).toHaveLength(2);
+    expect(r.txns[0]!.postedDate).toBe("2026-01-05");
+    expect(r.txns[0]!.merchantRaw).toBe("LOCAL BAKERY");
+    expect(r.txns[0]!.amountDollars).toBe(-12.4);
+    expect(r.warnings[0]).toMatch(/best-effort/i);
+  });
+
+  it("parses headerless CSV exports via best-effort fallback and flips all-positive charges", () => {
+    const p = fixture(
+      "headerless.csv",
+      "01/15/2026,STREAMING SERVICE,15.99\n01/22/2026,CORNER MARKET,42.10\n",
+    );
+    const r = parseStatementCsv(p);
+    expect(r.bestEffort).toBe(true);
+    expect(r.txns).toHaveLength(2);
+    expect(r.txns[0]!.amountDollars).toBe(-15.99);
+    expect(r.txns[1]!.amountDollars).toBe(-42.1);
+  });
+});

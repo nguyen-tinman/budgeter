@@ -12,6 +12,32 @@ export type Frequency =
   | "annually"
   | "one_time";
 
+export const FREQUENCY_LABELS: Record<Frequency, string> = {
+  weekly: "Weekly",
+  biweekly: "Every 2 weeks",
+  monthly: "Monthly",
+  quarterly: "Quarterly",
+  annually: "Yearly",
+  one_time: "One-time",
+};
+
+export const SAVINGS_TYPE_LABELS: Record<string, string> = {
+  hysa: "High-Yield Savings",
+  brokerage: "Brokerage",
+  roth_ira: "Roth IRA",
+  traditional_401k: "Traditional 401(k)",
+  roth_401k: "Roth 401(k)",
+  hsa: "HSA",
+  other: "Other",
+};
+
+export const INCOME_STATUS_LABELS: Record<string, string> = {
+  taxed: "Regular paycheck (W-2)",
+  pretax: "Pre-tax deduction",
+  posttax: "Post-tax deduction",
+  untaxable: "Tax-free income",
+};
+
 // Single source of frequency→monthly lives in @budgetkit/core/budget_math so
 // the Trends chart (core) and the budget UI agree. This thin wrapper keeps the
 // existing typed call sites.
@@ -275,6 +301,18 @@ export const HELP_TOPICS: Record<string, HelpTopic> = {
     body: "Cash that lands in your account each month, after taxes, payroll retirement (401k/HSA, Roth 401k) and the health premium, plus any non-taxable stipends.",
     immediate: "(gross − fed − CA − FICA − SDI − pretax payroll − health premium − post-tax payroll + non-taxable stipends) ÷ 12",
     final: "incomes + tax_tables + savings_items + benefits_settings",
+  },
+  "taxes-total": {
+    title: "Taxes & FICA",
+    body: "Everything withheld as tax for the year: federal income tax, CA income tax, FICA (Social Security + Medicare) and CA SDI. Expand the row for the breakdown.",
+    immediate: "federalTax + caTax + fica + caSdi",
+    final: "incomes + tax_tables + tax_settings + savings (pre-tax payroll) + benefits (health premium, stipends, bonus)",
+  },
+  "cash-flow": {
+    title: "Cash flow",
+    body: "Cash left over in a year after recurring expenses and the saving that comes out of your bank account (Roth IRA, brokerage, HYSA). Payroll retirement and the health premium are already out of take-home.",
+    immediate: "(monthlyTakeHome − monthlyExpenses) × 12 − fromCashContributions",
+    final: "incomes + tax_tables + expenses + savings_items + benefits_settings",
   },
   "package-value": {
     title: "Package value",

@@ -23,6 +23,6 @@
   class="ed-foot-ref"
   aria-label={`Footnote ${n}: ${def?.title ?? topic}`}
   title={def?.title ?? topic}
-  onclick={() => onopen?.(topic)}
-  onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onopen?.(topic); } }}
+  onclick={(e) => { e.stopPropagation(); onopen?.(topic); }}
+  onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onopen?.(topic); } }}
 >[{n}]</span>{"\u2060"}
