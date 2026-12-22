@@ -1328,6 +1328,7 @@ export interface ChatParseResponse {
   totalTxns?: number;
   chunksProcessed?: number;
   totalChunks?: number;
+  truncated?: boolean;
   proposals?: AiParsedProposal[];
   workspaceId?: number;
   error?: string;

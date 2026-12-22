@@ -3293,7 +3293,10 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
           send("delta", {
             text:
               `\nDone — found ${result.totalTxns} transaction${result.totalTxns === 1 ? "" : "s"} ` +
-              `(${result.proposals.length} expense${result.proposals.length === 1 ? "" : "s"} ready to review).`,
+              `(${result.proposals.length} expense${result.proposals.length === 1 ? "" : "s"} ready to review).` +
+              (result.truncated
+                ? " This statement was longer than the AI parser can read in one pass, so later rows were not extracted. Split the file or export a CSV, then parse again. The file will not be marked imported until a complete parse is applied."
+                : ""),
           });
           send("done", {
             ok: true,
@@ -3302,6 +3305,7 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
             totalTxns: result.totalTxns,
             chunksProcessed: result.chunksProcessed,
             totalChunks: result.totalChunks,
+            truncated: result.truncated,
             proposals: result.proposals,
             workspaceId,
           });

@@ -80,9 +80,21 @@ export interface AiParseStatementResult {
   totalTxns: number;
   chunksProcessed: number;
   totalChunks: number;
+  /** True when the statement was longer than the chunk cap and later lines were not sent to the model. */
+  truncated: boolean;
   proposals: AiParsedProposal[];
   rawTxns: RawTxn[];
 }
+
+interface CachedAiParse {
+  fileHash: string;
+  rawTxns: RawTxn[];
+  truncated: boolean;
+}
+
+/** Last successful `/parse` result per absolute statement path. Apply uses this
+ *  to bank the full extracted history instead of the reviewed expense subset. */
+const aiParseCache = new Map<string, CachedAiParse>();
 
 /**
  * Resolve a user-supplied file name or relative path strictly within
@@ -193,19 +205,28 @@ export function chunkStatementLines(
   maxChars = CHUNK_CHAR_BUDGET,
   maxChunks = MAX_CHUNKS,
 ): string[] {
+  return chunkStatementLinesWithStatus(lines, maxChars, maxChunks).chunks;
+}
+
+export function chunkStatementLinesWithStatus(
+  lines: readonly string[],
+  maxChars = CHUNK_CHAR_BUDGET,
+  maxChunks = MAX_CHUNKS,
+): { chunks: string[]; truncated: boolean } {
   const nonEmpty = lines.map((l) => l.trim()).filter((l) => l.length > 0);
-  if (nonEmpty.length === 0) return [];
+  if (nonEmpty.length === 0) return { chunks: [], truncated: false };
 
   const headerContext = nonEmpty.slice(0, Math.min(4, nonEmpty.length));
   const headerPrefix = headerContext.join("\n");
   const fullText = nonEmpty.join("\n");
   if (fullText.length <= maxChars) {
-    return [fullText];
+    return { chunks: [fullText], truncated: false };
   }
 
   const chunks: string[] = [];
   let current: string[] = [];
   let currentLen = 0;
+  let truncated = false;
 
   for (let i = 0; i < nonEmpty.length; i++) {
     const line = nonEmpty[i]!;
@@ -213,7 +234,10 @@ export function chunkStatementLines(
     if (current.length > 0 && currentLen + line.length + 1 + overhead > maxChars) {
       const body = current.join("\n");
       chunks.push(chunks.length === 0 ? body : `${headerPrefix}\n...\n${body}`);
-      if (chunks.length >= maxChunks) break;
+      if (chunks.length >= maxChunks) {
+        truncated = true;
+        break;
+      }
       current = [];
       currentLen = 0;
     }
@@ -221,11 +245,13 @@ export function chunkStatementLines(
     currentLen += line.length + 1;
   }
 
-  if (current.length > 0 && chunks.length < maxChunks) {
+  if (!truncated && current.length > 0 && chunks.length < maxChunks) {
     const body = current.join("\n");
     chunks.push(chunks.length === 0 ? body : `${headerPrefix}\n...\n${body}`);
+  } else if (!truncated && current.length > 0 && chunks.length >= maxChunks) {
+    truncated = true;
   }
-  return chunks;
+  return { chunks, truncated };
 }
 
 /** Build the dedicated extraction prompt for one chunk of raw statement text. */
@@ -467,7 +493,7 @@ export async function parseStatementWithAi(
     throw new Error(`No readable text found in ${resolved.fileName} (if this is a scanned image PDF, export a CSV from your bank instead).`);
   }
 
-  const chunks = chunkStatementLines(lines);
+  const { chunks, truncated } = chunkStatementLinesWithStatus(lines);
   const categories = ctx.categories.listAll();
   const categoryNames = categories.map((c) => c.name);
   const catNameToId = new Map(categories.map((c) => [c.name, c.id]));
@@ -521,6 +547,12 @@ export async function parseStatementWithAi(
   }
 
   const proposals = buildProposalsFromRawTxns(rawTxns, catNameToId);
+  try {
+    const fileHash = createHash("sha256").update(readFileSync(resolved.absPath)).digest("hex");
+    aiParseCache.set(resolved.absPath, { fileHash, rawTxns: [...rawTxns], truncated });
+  } catch {
+    /* cache is an optimization for apply; a failed hash just skips history banking */
+  }
   return {
     filePath: resolved.absPath,
     relativePath: resolved.relativePath,
@@ -528,6 +560,7 @@ export async function parseStatementWithAi(
     totalTxns: rawTxns.length,
     chunksProcessed,
     totalChunks: chunks.length,
+    truncated,
     proposals,
     rawTxns,
   };
@@ -535,8 +568,12 @@ export async function parseStatementWithAi(
 
 /**
  * Commit user-approved AI-parsed proposals into the active workspace in a
- * single DB transaction, skipping duplicates cleanly and optionally recording
- * the statement file in `statement_imports` so the Import tab reflects it.
+ * single DB transaction, skipping duplicates cleanly.
+ *
+ * Transaction history is banked only from a complete cached `/parse` of the
+ * same file bytes. Recording `statement_imports` from the reviewed expense
+ * subset used to mark the file imported and make a later full
+ * `catalogue_expenses` commit skip every real row.
  */
 export function applyAiParsedProposals(
   ctx: ToolCtx,
@@ -555,6 +592,7 @@ export function applyAiParsedProposals(
 
   let fileHash: string | null = null;
   let relPath: string | null = null;
+  let cachedParse: CachedAiParse | null = null;
   if (opts.relativePath) {
     const resolved = resolveStatementFile(opts.relativePath, {
       statementsRoot: opts.statementsRoot,
@@ -563,6 +601,8 @@ export function applyAiParsedProposals(
       try {
         fileHash = createHash("sha256").update(readFileSync(resolved.absPath)).digest("hex");
         relPath = resolved.relativePath;
+        const cached = aiParseCache.get(resolved.absPath);
+        if (cached && cached.fileHash === fileHash) cachedParse = cached;
       } catch {
         /* non-fatal */
       }
@@ -570,21 +610,27 @@ export function applyAiParsedProposals(
   }
 
   ctx.tx(() => {
-    if (fileHash && relPath && proposals.length > 0) {
+    const completeHistory =
+      cachedParse !== null && !cachedParse.truncated && cachedParse.rawTxns.length > 0;
+    if (fileHash && relPath && completeHistory && cachedParse) {
       const rec = ctx.statementImports.record({
-        sourceAccount: "unknown",
+        sourceAccount: cachedParse.rawTxns[0]?.accountType ?? "unknown",
         fileHash,
         filePath: relPath,
-        txnCount: proposals.length,
+        txnCount: cachedParse.rawTxns.length,
       });
       if (!rec.alreadyImported) {
-        const rows = proposals.map((p) => ({
-          postedDate: p.spendDate ?? new Date().toISOString().slice(0, 10),
-          merchantRaw: p.label,
-          merchantNormalized: normalizeMerchant(p.label),
-          amountDollars: round2(-Math.abs(p.amountDollars)),
-          categoryId: p.categoryId,
-          accountType: "unknown" as const,
+        const catMap = ctx.categories.listByName();
+        const rows = cachedParse.rawTxns.map((t) => ({
+          postedDate: t.postedDate,
+          merchantRaw: t.merchantRaw,
+          merchantNormalized: t.merchantNormalized,
+          amountDollars: t.amountDollars,
+          categoryId:
+            (t.categoryHint ? catMap.get(t.categoryHint) : undefined) ??
+            catMap.get(defaultMerchantCategorizer(t)) ??
+            null,
+          accountType: t.accountType,
         }));
         ctx.transactions.insertMany(rec.importId, rows);
       }
