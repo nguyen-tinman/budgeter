@@ -140,13 +140,34 @@ function parseRawNumber(value: unknown): number | null {
   return null;
 }
 
-function parseAmount(value: unknown): number | null {
+function parseAmount(value: unknown, invertPositiveCharges: boolean): number | null {
   const n = parseRawNumber(value);
   if (n === null) return null;
   // SIGN CONVENTION:
-  // Amex personal export uses positive for CHARGES, negative for credits/payments.
-  // We store charges as negative dollars (your spend) so totals across accounts sum cleanly.
-  return round2(-n);
+  // Amex / Discover / Apple Card exports use positive for CHARGES and negative
+  // for credits/payments. Signed bank exports already store charges as negative.
+  // We store charges as negative dollars so totals across accounts sum cleanly.
+  return round2(invertPositiveCharges ? -n : n);
+}
+
+/** True when a spreadsheet uses the positive-charge card convention. */
+function isPositiveChargeSpreadsheet(header: unknown[], filePath: string): boolean {
+  const names = header.map((v) =>
+    typeof v === "string" ? v.replace(/\u00a0/g, " ").trim().toLowerCase() : "",
+  );
+  const fileBase = filePath.toLowerCase();
+  const hasAmexCol =
+    names.includes("card member") ||
+    names.includes("appears on your statement as") ||
+    names.includes("extended details");
+  if (hasAmexCol || fileBase.includes("amex")) return true;
+  // Discover: "Trans. Date", "Post Date", "Description", "Amount", "Category"
+  if (names.includes("trans. date") && names.includes("amount")) return true;
+  // Apple Card: "Transaction Date", "Clearing Date", ..., "Amount (USD)"
+  if (names.includes("clearing date") && names.some((s) => s === "amount" || s.startsWith("amount "))) {
+    return true;
+  }
+  return false;
 }
 
 function inferAmexFlavor(filename: string): AccountType {
@@ -258,6 +279,8 @@ export function parseAmexXlsx(
   }
 
   const accountType = opts?.accountType ?? inferAmexFlavor(filePath);
+  const invertPositiveCharges =
+    cAmount >= 0 && cDebit < 0 && cCredit < 0 && isPositiveChargeSpreadsheet(header, filePath);
   const txns: RawTxn[] = [];
 
   for (let i = headerRowIdx + 1; i < rows.length; i++) {
@@ -275,7 +298,7 @@ export function parseAmexXlsx(
     const date = rawDateToISO(dateRaw);
     let amount: number | null = null;
     if (cAmount >= 0) {
-      amount = parseAmount(amountRaw);
+      amount = parseAmount(amountRaw, invertPositiveCharges);
     } else {
       const d = parseRawNumber(debitRaw);
       const c = parseRawNumber(creditRaw);
