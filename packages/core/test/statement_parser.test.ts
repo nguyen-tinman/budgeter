@@ -308,6 +308,47 @@ describe("parseAmexXlsx", () => {
     expect(r.txns[0]?.amountDollars).toBe(-1.23);
   });
 
+  it("keeps signed amounts on a bank Excel export instead of applying the Amex flip", () => {
+    // Import accepts .xlsx from any bank. A signed checking export stores
+    // charges as negative and deposits as positive — the opposite of Amex.
+    const ws = utils.aoa_to_sheet([
+      ["Date", "Description", "Amount"],
+      ["01/15/2026", "RENT PAYMENT", -1850],
+      ["01/16/2026", "GROCERY MART", -84.25],
+      ["01/20/2026", "PAYCHECK", 3200],
+    ]);
+    const wb = utils.book_new();
+    utils.book_append_sheet(wb, ws, "Activity");
+    const buf = write(wb, { bookType: "xlsx", type: "buffer" });
+    const path = join(tmpDir, "chase_checking.xlsx");
+    writeFileSync(path, buf);
+
+    const r = parseAmexXlsx(path);
+    expect(r.warnings).toEqual([]);
+    expect(r.txns).toHaveLength(3);
+    expect(r.txns[0]?.amountDollars).toBe(-1850);
+    expect(r.txns[1]?.amountDollars).toBe(-84.25);
+    expect(r.txns[2]?.amountDollars).toBe(3200);
+  });
+
+  it("still flips Discover-style positive charges in Excel", () => {
+    const ws = utils.aoa_to_sheet([
+      ["Trans. Date", "Post Date", "Description", "Amount", "Category"],
+      ["01/15/2026", "01/16/2026", "CORNER MARKET", 42.1, "Groceries"],
+      ["01/20/2026", "01/20/2026", "PAYMENT THANK YOU", -100, ""],
+    ]);
+    const wb = utils.book_new();
+    utils.book_append_sheet(wb, ws, "Activity");
+    const buf = write(wb, { bookType: "xlsx", type: "buffer" });
+    const path = join(tmpDir, "discover_activity.xlsx");
+    writeFileSync(path, buf);
+
+    const r = parseAmexXlsx(path);
+    expect(r.txns).toHaveLength(2);
+    expect(r.txns[0]?.amountDollars).toBe(-42.1);
+    expect(r.txns[1]?.amountDollars).toBe(100);
+  });
+
   it("returns a warning when header row cannot be located", () => {
     const ws = utils.aoa_to_sheet([["a", "b"], ["c", "d"]]);
     const wb = utils.book_new();
