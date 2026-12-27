@@ -3307,10 +3307,13 @@ export function chatRouter(opts: ChatRouterOptions = {}): Hono {
           });
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
-          const isNotFound = /not found in statements\//i.test(msg) || /No readable text found/i.test(msg);
+          const isValidation =
+            /not found in statements\//i.test(msg) ||
+            /No readable text found/i.test(msg) ||
+            /too long for the local AI parser/i.test(msg);
           send("error", {
             ok: false,
-            error: isNotFound ? "validation" : "llm_unreachable",
+            error: isValidation ? "validation" : "llm_unreachable",
             message: msg,
           });
         } finally {

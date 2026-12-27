@@ -213,7 +213,6 @@ export function chunkStatementLines(
     if (current.length > 0 && currentLen + line.length + 1 + overhead > maxChars) {
       const body = current.join("\n");
       chunks.push(chunks.length === 0 ? body : `${headerPrefix}\n...\n${body}`);
-      if (chunks.length >= maxChunks) break;
       current = [];
       currentLen = 0;
     }
@@ -221,9 +220,16 @@ export function chunkStatementLines(
     currentLen += line.length + 1;
   }
 
-  if (current.length > 0 && chunks.length < maxChunks) {
+  if (current.length > 0) {
     const body = current.join("\n");
     chunks.push(chunks.length === 0 ? body : `${headerPrefix}\n...\n${body}`);
+  }
+  // Never return a partial packing: later statement lines would vanish from
+  // the review list while the UI still reports a completed parse.
+  if (chunks.length > maxChunks) {
+    throw new Error(
+      `Statement is too long for the local AI parser (${chunks.length} parts needed, max ${maxChunks}). Split the file or export a shorter date range, then parse again.`,
+    );
   }
   return chunks;
 }
@@ -388,7 +394,6 @@ export function buildProposalsFromRawTxns(
   catNameToId: ReadonlyMap<string, number>,
 ): AiParsedProposal[] {
   const proposals: AiParsedProposal[] = [];
-  const coveredMerchants = new Set<string>();
 
   const catalogued = catalogueExpenses([...rawTxns]);
   for (const cand of catalogued.candidates) {
@@ -412,13 +417,24 @@ export function buildProposalsFromRawTxns(
       occurrences: cand.occurrences,
       sourceAccount: cand.sourceAccount,
     });
-    coveredMerchants.add(normalizeMerchant(cand.label));
   }
+
+  // A catalogued cluster covers only charges at that merchant AND amount.
+  // Matching on merchant alone dropped a one-time $89.99 at a store that
+  // also had a $15.99 monthly subscription.
+  const chargeCoveredByCatalogue = (t: RawTxn): boolean =>
+    catalogued.candidates.some((cand) => {
+      if (normalizeMerchant(cand.label) !== t.merchantNormalized) return false;
+      const candAmt = Math.abs(cand.amountDollars);
+      const txnAmt = Math.abs(t.amountDollars);
+      const tol = Math.max(0.01, candAmt * 0.05);
+      return Math.abs(candAmt - txnAmt) <= tol;
+    });
 
   // Append individual charges not already surfaced as a catalogued cluster.
   for (const t of rawTxns) {
     if (t.amountDollars >= 0) continue; // skip credits/payments
-    if (coveredMerchants.has(t.merchantNormalized)) continue;
+    if (chargeCoveredByCatalogue(t)) continue;
     const amountDollars = round2(Math.abs(t.amountDollars));
     const categoryName = t.categoryHint || defaultMerchantCategorizer(t) || FALLBACK_CATEGORY;
     const id = createHash("sha256")
