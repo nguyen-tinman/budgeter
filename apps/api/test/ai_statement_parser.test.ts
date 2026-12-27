@@ -3,9 +3,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, closeDb, migrate, buildToolCtx } from "@budgetkit/db";
+import { normalizeMerchant } from "@budgetkit/core";
 import type { LlamaClient } from "../src/services/llama_client.js";
 import {
   applyAiParsedProposals,
+  buildProposalsFromRawTxns,
   chunkStatementLines,
   parseAiTransactionsJson,
   parseStatementWithAi,
@@ -46,6 +48,23 @@ describe("ai_statement_parser helpers", () => {
     const chunks = chunkStatementLines(lines, 500, 6);
     expect(chunks.length).toBeGreaterThan(1);
     expect(chunks[1]).toContain("MY CREDIT UNION STATEMENT");
+    const joined = chunks.join("\n");
+    for (const line of lines) expect(joined).toContain(line);
+  });
+
+  it("refuses to drop trailing lines when a statement exceeds the chunk cap", () => {
+    const lines = [
+      "REGIONAL CREDIT UNION STATEMENT",
+      "Period: Jan 2025 - Dec 2025",
+      "Account: Checking",
+      "Date Description Amount",
+      ...Array.from(
+        { length: 900 },
+        (_, i) =>
+          `2025-${String((i % 12) + 1).padStart(2, "0")}-${String((i % 28) + 1).padStart(2, "0")} MERCHANT_${i} LONG DESCRIPTION TEXT -$12.34`,
+      ),
+    ];
+    expect(() => chunkStatementLines(lines)).toThrow(/too long for the local AI parser/);
   });
 
   it("defensively parses JSON arrays wrapped in think blocks, code fences, or truncated tails", () => {
@@ -66,6 +85,42 @@ describe("ai_statement_parser helpers", () => {
       category: "Food",
     });
     expect(rows[1]!.category).toBe("Subscriptions");
+  });
+
+  it("keeps a one-time charge when the same merchant also has a recurring cluster", () => {
+    const raw = [
+      {
+        postedDate: "2026-01-05",
+        merchantRaw: "NETFLIX.COM",
+        merchantNormalized: normalizeMerchant("NETFLIX.COM"),
+        amountDollars: -15.99,
+        accountType: "unknown" as const,
+      },
+      {
+        postedDate: "2026-02-05",
+        merchantRaw: "NETFLIX.COM",
+        merchantNormalized: normalizeMerchant("NETFLIX.COM"),
+        amountDollars: -15.99,
+        accountType: "unknown" as const,
+      },
+      {
+        postedDate: "2026-02-18",
+        merchantRaw: "NETFLIX.COM",
+        merchantNormalized: normalizeMerchant("NETFLIX.COM"),
+        amountDollars: -89.99,
+        accountType: "unknown" as const,
+      },
+    ];
+    const proposals = buildProposalsFromRawTxns(
+      raw,
+      new Map([
+        ["Subscriptions", 1],
+        ["Discretionary", 2],
+      ]),
+    );
+    expect(proposals.some((p) => p.amountDollars === 15.99 && p.frequency === "monthly")).toBe(true);
+    expect(proposals.some((p) => p.amountDollars === 89.99 && p.frequency === "one_time")).toBe(true);
+    expect(proposals.filter((p) => p.amountDollars === 15.99)).toHaveLength(1);
   });
 });
 
